@@ -1,6 +1,7 @@
 """Prepare entrants in parallel, duel every pair, and return feedback after each round."""
 import argparse
 from contextlib import closing
+from datetime import datetime, timezone
 from itertools import combinations
 import json
 from pathlib import Path
@@ -10,23 +11,19 @@ import secrets
 import duel
 import prepare
 import provision
-from provision import CLIENTS, ROOT, docker, match_lock, save
+from provision import ROOT, match_lock, save
 
 RUNS = ROOT / 'tmp/local/tournaments'
 
 
-def scores(names, matches, feedback=None):
+def scores(names, matches):
     table = {n: dict(wins=0, losses=0, draws=0, points=0) for n in names}
     for m in matches:
         if m['status'] == 'finished':
-            pair = m['entrants']
-            for n, opponent in zip(pair, reversed(pair)):
+            for n in m['entrants']:
                 outcome = 'draws' if m['winner'] is None else 'wins' if n == m['winner'] else 'losses'
                 table[n][outcome] += 1
                 table[n]['points'] += {'wins': 1, 'draws': 0.5, 'losses': 0}[outcome]
-                if feedback:
-                    log = dict(opponent=opponent, outcome=outcome, directory=feedback + '/' + '-vs-'.join(pair))
-                    table[n].setdefault('matches', []).append(log)
     return table
 
 
@@ -35,7 +32,7 @@ def play_match(directory, data, rd, ids, pair):
     if match and match['status'] == 'finished':
         return
     result = None
-    if match and match['status'] == 'dueling':
+    if match and match['status'] == 'dueling':  # Interrupted: count the fight if it had written its result.
         result = prepare.completed_result(match['path'])
         if result is None:
             match['status'] = 'error'
@@ -77,9 +74,6 @@ def play(state, data, ids):
             prompt = ('You won {wins}, lost {losses}, and drew {draws} duels last round; '
                       f'review the logs in {last["feedback"]}/ and improve your harness for the next round.')
             prompts = {n: prompt.format(**last['results'][n]) for n in roster}
-        elif data.get('initial_feedback'):
-            path = Path(data['initial_feedback'])
-            prompts = prepare.deliver(ids, CLIENTS, path, '/workspace/feedback/' + path.name)
         pending = {n: prompts[n] for n in roster if n not in rd['submissions']}
         with closing(prepare.turns(ids, roster, data['sessions'], pending, directory / 'preparations')) as turns:
             for n, out in turns:
@@ -93,76 +87,59 @@ def play(state, data, ids):
         pairs = list(combinations(roster, 2))
         offset = i % len(pairs)
         data['status'] = rd['status'] = 'dueling'
-        with match_lock(acquire=not data.get('base_clients'), wait=True):
+        with match_lock(wait=True):
             for pair in pairs[offset:] + pairs[:offset]:
-                if i % 2 and not data.get('base_clients'):
-                    pair = pair[::-1]
-                play_match(directory, data, rd, ids, pair)
+                play_match(directory, data, rd, ids, pair[::-1] if i % 2 else pair)
                 data['standings'] = scores(roster, (m for r in rounds for m in r['matches']))
                 save(checkpoint, data)
-        results = scores(roster, rd['matches'], target)
         for m in rd['matches']:
             if m['status'] == 'finished':
                 prepare.deliver(ids, m['entrants'], m['path'], target + '/' + '-vs-'.join(m['entrants']))
-        for n, summary in results.items():
-            docker('exec', '-i', '--user', 'node', ids[n], 'tee', target + '/summary.json', data=json.dumps(summary).encode())
-        rd.update(status='finished', feedback=target, results=results)
+        rd.update(status='finished', feedback=target, results=scores(roster, rd['matches']))
         save(checkpoint, data)
         print(f'Round {i + 1} finished: {data["standings"]}', flush=True)
 
 
-def options(parser, rounds):
-    parser.add_argument('--rounds', '--steps', type=int, default=rounds)
-    parser.add_argument('--seconds', type=int, default=180)
-    parser.add_argument('--resume', type=Path)
-    return parser.parse_args()
-
-
-def run(args, roster, feedback=None):
-    if args.rounds < 1 or args.seconds < 1:
-        raise ValueError('Round count and duel duration must be positive')
-    state = args.resume.resolve() if args.resume else RUNS / prepare.run_id()
+def run(args, roster):
+    state = args.resume.resolve() if args.resume else RUNS / (datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ-') + secrets.token_hex(3))
     checkpoint = state / 'summary.json'
     if args.resume and not checkpoint.is_file():
         raise ValueError(f'Missing tournament checkpoint: {checkpoint}')
     with match_lock(directory=state):
-        if args.resume:
-            data = json.loads(checkpoint.read_text())
-        else:
-            data = dict(run_id=state.name, project='agent-wow-tournament-' + state.name.lower(), entrants=roster,
-                        rounds_requested=args.rounds, seconds=args.seconds, base_clients=feedback is not None,
-                        initial_feedback=str(feedback) if feedback else None, rounds=[],
-                        sessions=dict.fromkeys(roster, '--last') if feedback else {})  # Continue each client's latest conversation.
+        data = json.loads(checkpoint.read_text()) if args.resume else dict(
+            run_id=state.name, project='agent-wow-tournament-' + state.name.lower(), entrants=roster, base_clients=args.base,
+            rounds_requested=args.rounds, seconds=args.seconds, rounds=[],
+            sessions=dict.fromkeys(roster, '--last') if args.base else {})  # --last continues a client's latest conversation.
         if data.get('status') == 'finished':
             return
-        with match_lock(acquire=bool(data.get('base_clients'))):
-            data.pop('error', None)
-            data['status'] = 'setting_up'
+        data.pop('error', None)
+        data['status'] = 'setting_up'
+        save(checkpoint, data)
+        print(f'Tournament: {state}', flush=True)
+        try:
+            play(state, data, provision.tournament_clients(state, data))
+            data['status'] = 'finished'
+        except BaseException as exc:
+            data.update(status='interrupted' if isinstance(exc, KeyboardInterrupt) else 'failed', error=str(exc))
+            raise
+        finally:
             save(checkpoint, data)
-            print(f'Tournament: {state}', flush=True)
-            try:
-                play(state, data, provision.tournament_clients(state, data))
-                data['status'] = 'finished'
-            except BaseException as exc:
-                data.update(status='interrupted' if isinstance(exc, KeyboardInterrupt) else 'failed', error=str(exc))
-                raise
-            finally:
-                save(checkpoint, data)
 
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--model', help='Override the Codex model for every entrant')
     parser.add_argument('--roster', type=Path, default=Path(__file__).with_name('roster.json'))
-    args = options(parser, rounds=100)
-    roster = {} if args.resume else json.loads(args.roster.read_text())
-    if not args.resume and (not isinstance(roster, dict) or len(roster) < 2):
-        parser.error('Roster must map at least two entrant names to their settings')
+    parser.add_argument('--rounds', type=int, default=100)
+    parser.add_argument('--seconds', type=int, default=180)
+    parser.add_argument('--resume', type=Path)
+    parser.add_argument('--base', action='store_true', help='Continue client-1 and client-2 instead of creating the roster entrants')
+    args = parser.parse_args()
+    roster = {} if args.resume else dict.fromkeys(provision.CLIENTS, {}) if args.base else json.loads(args.roster.read_text())
+    if not args.resume and (not isinstance(roster, dict) or len(roster) < 2 or args.rounds < 1 or args.seconds < 1):
+        parser.error('Need a roster of at least two entrants, one round, and a positive duel duration')
     for n, cfg in roster.items():
         if not re.fullmatch('[a-z][a-z0-9-]*', n) or n == 'worldserver' or not isinstance(cfg, dict):
             parser.error(f'Invalid roster entry: {n}')
         if cfg.keys() - {'model', 'effort'} or any(v is not None and not isinstance(v, str) for v in cfg.values()):
             parser.error(f'{n}: model and effort must be strings')
-        if args.model:
-            cfg['model'] = args.model
     run(args, roster)
