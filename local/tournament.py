@@ -48,8 +48,8 @@ def play_match(directory, data, rd, ids, pair):
         rd['matches'].append(match)
         save(directory.parent / 'summary.json', data)
         try:
-            provision.run(clients=pair, containers=ids, state=directory, acquire_lock=False,
-                          on_ready=lambda clients, players: duel.fight(clients, players, data['seconds'], clients=pair, output=path))
+            provision.run(clients=pair, containers=ids, acquire_lock=False,
+                          on_ready=lambda containers, players: duel.fight(containers, players, data['seconds'], path))
         except Exception as exc:
             match.update(status='error', error=str(exc))
             raise
@@ -84,7 +84,7 @@ def play(state, data, ids):
         with closing(prepare.turns(ids, roster, data['sessions'], pending, directory / 'preparations')) as turns:
             for n, out in turns:
                 save(checkpoint, data)
-                provision.run(check=True, clients=(n,), containers=ids, state=directory, acquire_lock=False)
+                provision.run(check=True, clients=(n,), containers=ids, acquire_lock=False)
                 archive = directory / (n + '-submission.tar.gz')
                 digest = prepare.snapshot(ids[n], archive)
                 rd['submissions'][n] = dict(sha256=digest, archive=str(archive), preparation=str(out))
@@ -131,7 +131,8 @@ def run(args, roster, feedback=None):
         else:
             data = dict(run_id=state.name, project='agent-wow-tournament-' + state.name.lower(), entrants=roster,
                         rounds_requested=args.rounds, seconds=args.seconds, base_clients=feedback is not None,
-                        initial_feedback=str(feedback) if feedback else None, sessions={}, rounds=[])
+                        initial_feedback=str(feedback) if feedback else None, rounds=[],
+                        sessions=dict.fromkeys(roster, '--last') if feedback else {})  # Continue each client's latest conversation.
         if data.get('status') == 'finished':
             return
         with match_lock(acquire=bool(data.get('base_clients'))):
@@ -140,10 +141,7 @@ def run(args, roster, feedback=None):
             save(checkpoint, data)
             print(f'Tournament: {state}', flush=True)
             try:
-                ids = provision.tournament_clients(state, data)
-                if data.get('base_clients') and not data['sessions']:
-                    data['sessions'] = {n: prepare.previous_session(ids[n]) for n in CLIENTS}
-                play(state, data, ids)
+                play(state, data, provision.tournament_clients(state, data))
                 data['status'] = 'finished'
             except BaseException as exc:
                 data.update(status='interrupted' if isinstance(exc, KeyboardInterrupt) else 'failed', error=str(exc))

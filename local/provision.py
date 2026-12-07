@@ -55,32 +55,24 @@ def tournament_clients(state, data):
     base = client_ids()
     if data.get('base_clients'):
         return base
-    world, names = base['worldserver'], data['entrants']
-    env, config = state / '.env', state / 'compose.json'
+    world, names, config = base['worldserver'], data['entrants'], state / 'compose.json'
     if not config.exists():
         realm = json.loads(docker(*BASE, 'config', '--format', 'json'))
         client = realm['services']['client-1']
         runtime = {k: client[k] for k in ('image', 'privileged', 'tmpfs', 'healthcheck', 'networks')}
         services, volumes = {}, {}
-        settings = {'ARENA_NETWORK': realm['networks']['game']['name']}
         prefix = 'T' + secrets.token_hex(3).upper()
         for i, name in enumerate(names):
-            key = name.upper().replace('-', '_')
-            settings.update({key + '_ACCOUNT': prefix + str(i), key + '_PASSWORD': secrets.token_hex(8)})
             mounts = {name + '-workspace': '/workspace', name + '-home': '/home/node', name + '-modules': '/var/lib/docker'}
             volumes.update(dict.fromkeys(mounts, {}))
             services[name] = dict(runtime, volumes=[f'{v}:{dst}' for v, dst in mounts.items()] + [f'{BUILDS}:/workspace/builds:ro'],
-                                  environment={f'WOW_{k}': '${' + key + '_' + k + '}' for k in ('ACCOUNT', 'PASSWORD')})
-        if not env.exists():  # Existing tournaments already have their account credentials.
-            temp = state / '.env.tmp'
-            temp.write_text(''.join(f'{k}={v}\n' for k, v in settings.items()))
-            temp.chmod(0o600)
-            temp.replace(env)
-        save(config, dict(services=services, volumes=volumes, networks={'game': dict(external=True, name='${ARENA_NETWORK}')}))
-    compose = ('compose', '--env-file', env, '-p', data['project'], '-f', config)
+                                  environment=dict(WOW_ACCOUNT=prefix + str(i), WOW_PASSWORD=secrets.token_hex(8)))
+        network = dict(external=True, name=realm['networks']['game']['name'])
+        save(config, dict(services=services, volumes=volumes, networks={'game': network}))
+    compose = ('compose', '-p', data['project'], '-f', config)
     docker(*compose, 'up', '-d', '--wait', '--wait-timeout', '240', '--no-recreate', '--pull', 'never', timeout=300)
     ids = client_ids(names, compose)
-    if not (data.get('setup_complete') and data.get('accounts_ready')):
+    if not data.get('setup_complete'):
         subprocess.run([sys.executable, ROOT / 'local/harness/install.py', '--skip-build', '--containers', *ids.values()], check=True)
         auth = docker('exec', '--user', 'node', base['client-1'], 'cat', '/home/node/.codex/auth.json')
         with match_lock(wait=True), closing(Console(world)) as console:
@@ -91,7 +83,7 @@ def tournament_clients(state, data):
                 reply = console.command(f'account create {account} {password}').lower()
                 if 'account created' not in reply and 'already exist' not in reply:
                     raise RuntimeError(f'Could not create tournament account {account}')
-        data.update(setup_complete=True, accounts_ready=True)
+        data['setup_complete'] = True
         save(state / 'summary.json', data)
     return dict(ids, worldserver=world)
 
@@ -107,13 +99,9 @@ def rpc(container, method, params=None, timeout=10):
 
 
 def process_running(container, name):
-    if name == 'codex':
-        # Codex's persistent server can outlive the interactive or exec client.
-        lines = docker('exec', container, 'sh', '-c', 'pgrep -ax codex || true').decode().splitlines()
-        return any(len(parts) < 3 or parts[2] not in ('app-server', 'exec-server')
-                   for parts in (line.split() for line in lines))
-    return json.loads(docker('exec', container, 'sh', '-c',
-        'pgrep -x "$1" >/dev/null && echo true || echo false', 'sh', name))
+    # Codex's persistent servers can outlive the interactive or exec client.
+    return bool(docker('exec', container, 'sh', '-c',
+        'pgrep -ax "$1" | awk \'$3 !~ /^(app|exec)-server$/\'', 'sh', name))
 
 
 def character_name(prefix='Duel'):
@@ -152,22 +140,18 @@ class Console:
             self.process.communicate()
 
 
-def run(check=False, on_ready=None, acquire_lock=True, clients=CLIENTS, containers=None, state=STATE):
-    state.mkdir(parents=True, exist_ok=True)
+def run(check=False, on_ready=None, acquire_lock=True, clients=CLIENTS, containers=None):
+    STATE.mkdir(parents=True, exist_ok=True)
     catalog = json.loads((BUILDS / 'index.json').read_text())
     choices = {'builds/' + entry['build']: entry for entry in catalog['builds']}
     with match_lock(acquire_lock):
         ids = containers or client_ids((*clients, 'worldserver'))
         plans = []
         for client in clients:
-            selected_exists = docker('exec', '--user', 'node', ids[client], 'sh', '-c',
-                'if [ -f /workspace/next-match.json ]; then printf yes; fi').strip() == b'yes'
-            if not selected_exists:
-                raise ValueError(client + ': missing /workspace/next-match.json; '
-                    'select a supplied build and prepare modules/duel/harness.py before starting a duel')
-            selected = json.loads(docker('exec', '--user', 'node', ids[client], 'cat', '/workspace/next-match.json'))
+            selected = json.loads(docker('exec', '--user', 'node', ids[client], 'sh', '-c',
+                'cat /workspace/next-match.json 2>/dev/null || echo null'))
             if not isinstance(selected, dict) or not isinstance(selected.get('build'), str) or selected['build'] not in choices:
-                raise ValueError(client + ': select a supplied builds/<name>/build.json')
+                raise ValueError(client + ': select a supplied builds/<name>/build.json in /workspace/next-match.json')
             account = docker('exec', ids[client], 'printenv', 'WOW_ACCOUNT').decode().strip()
             if not re.fullmatch(r'[A-Z0-9]{1,16}', account):
                 raise ValueError('Unexpected local player account name')
@@ -190,7 +174,7 @@ def run(check=False, on_ready=None, acquire_lock=True, clients=CLIENTS, containe
                     raise RuntimeError('Native template import failed for ' + entry['build'])
                 created.append((client, name))
                 player = dict(name=name, build='builds/' + entry['build'], template_sha256=entry['sha256'], catalog_version=catalog['version'])
-                target = state / (client + '-character.json')
+                target = STATE / (client + '-character.json')
                 save(target, player)
                 target.chmod(0o644)
                 docker('cp', target, ids[client] + ':/workspace/character.json')
@@ -198,7 +182,7 @@ def run(check=False, on_ready=None, acquire_lock=True, clients=CLIENTS, containe
                 players.append(player)
                 print(client + ': imported ' + entry['build'] + ' as ' + name, flush=True)
             if on_ready:
-                return on_ready(ids, players)
+                on_ready([ids[c] for c in clients], players)
         finally:
             errors = []
             try:

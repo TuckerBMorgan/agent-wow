@@ -3,12 +3,10 @@ import argparse
 from contextlib import ExitStack
 from datetime import datetime, timezone
 import hashlib
-import io
 import json
 from pathlib import Path
 import secrets
 import subprocess
-import tarfile
 import time
 
 from provision import CLIENTS, ROOT, client_ids, docker, match_lock, process_running, run, save
@@ -33,37 +31,13 @@ def ready(cid):
     docker('exec', '--user', 'node', cid, 'codex', 'login', 'status')
 
 
-def previous_session(cid):
-    # Used only when adopting an existing interactive conversation.
-    return docker('exec', '--user', 'node', cid, 'python3', '-c', """
-import json
-import os
-from pathlib import Path
-home = Path(os.environ.get('CODEX_HOME', Path.home() / '.codex'))
-for p in sorted((home / 'sessions').rglob('*.jsonl'), key=lambda p: p.stat().st_mtime, reverse=True):
-    with p.open() as f:
-        meta = json.loads(f.readline()).get('payload', {})
-    if meta.get('cwd') == '/workspace':
-        print(meta['id'])
-        break
-else: raise SystemExit('No previous workspace conversation')
-""").decode().strip()
-
-
 def snapshot(cid, archive_path=None):
-    payload = docker('exec', '--user', 'node', cid, 'tar', '--exclude=__pycache__', '--exclude=node_modules',
+    # Sorted names and a fixed timestamp make the archive bytes depend only on the submitted files.
+    payload = docker('exec', '--user', 'node', cid, 'tar', '--sort=name', '--mtime=@0', '--exclude=__pycache__', '--exclude=node_modules',
                      '--exclude=.git', '--exclude=.venv', '-czf', '-', '-C', '/workspace', 'modules', 'scripts', 'next-match.json')
     if archive_path is not None:
         archive_path.write_bytes(payload)
-    # Hash contents rather than tar timestamps; keep compatibility with saved submissions.
-    digest = hashlib.sha256()
-    with tarfile.open(fileobj=io.BytesIO(payload)) as archive:
-        for m in sorted(archive.getmembers(), key=lambda m: m.name):
-            if not m.isdir():
-                digest.update(m.name.encode() + b'\0' + m.type + b'\0')
-                digest.update(archive.extractfile(m).read() if m.isfile() else m.linkname.encode())
-                digest.update(b'\0')
-    return digest.hexdigest()
+    return hashlib.sha256(payload).hexdigest()
 
 
 def feedback(path):
@@ -88,15 +62,12 @@ def deliver(ids, pair, path, target):
     result = feedback(path)
     prompts = {}
     for index, name in enumerate(pair):
-        cid = ids[name]
-        docker('exec', '--user', 'node', cid, 'mkdir', '-p', target)
-        for filename in ('result.json', 'states.jsonl'):
-            docker('cp', Path(path) / filename, f'{cid}:{target}/{filename}')
-        docker('exec', cid, 'chown', 'node:node', target + '/result.json', target + '/states.jsonl')
         player, opponent = (result['players'][i]['name'] for i in (index, 1 - index))
         outcome = 'drew' if result['winner'] is None else 'won' if player == result['winner'] else 'lost'
-        info = dict(client=name, character=player, outcome=outcome, opponent=opponent)
-        docker('exec', '-i', '--user', 'node', cid, 'tee', target + '/player.json', data=json.dumps(info).encode())
+        files = {f: (Path(path) / f).read_bytes() for f in ('result.json', 'states.jsonl')}
+        files['player.json'] = json.dumps(dict(client=name, character=player, outcome=outcome, opponent=opponent)).encode()
+        for filename, body in files.items():  # Written as node, so the agent owns its feedback.
+            docker('exec', '-i', '--user', 'node', ids[name], 'sh', '-c', 'mkdir -p "$1" && cat > "$1/$2"', 'sh', target, filename, data=body)
         prompts[name] = f'You {outcome} the last duel; review the logs in {target}/ and improve your harness for the next round.'
     return prompts
 
@@ -169,7 +140,7 @@ def parser(description):
 def prepare_pair(args, check_build=False):
     with match_lock():
         ids = client_ids()
-        sessions = {n: previous_session(ids[n]) for n in CLIENTS} if args.feedback else {}
+        sessions = dict.fromkeys(CLIENTS, '--last') if args.feedback else {}  # Continue each client's latest conversation.
         if args.check:
             if args.feedback:
                 feedback(args.feedback)
