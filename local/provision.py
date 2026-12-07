@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Import the two selected canonical characters and hold the lock through their duel."""
 import fcntl
+from contextlib import closing, contextmanager
 import json
 import os
 from pathlib import Path
@@ -8,6 +9,7 @@ import re
 import secrets
 import select
 import subprocess
+import sys
 import time
 
 from catalog import BUILDS
@@ -15,6 +17,18 @@ from catalog import BUILDS
 ROOT = Path(__file__).resolve().parents[1]
 STATE = ROOT / 'tmp/local/provision'
 CLIENTS = ('client-1', 'client-2')
+BASE = ('compose', '--env-file', ROOT / 'tmp/local/.env', '-f', ROOT / 'local/compose.yaml')
+
+
+@contextmanager
+def match_lock(acquire=True, wait=False, directory=STATE):
+    if not acquire:
+        yield
+        return
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with (directory / 'lock').open('a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | (0 if wait else fcntl.LOCK_NB))
+        yield
 
 
 def docker(*args, data=None, timeout=90):
@@ -30,6 +44,50 @@ def save(path, value):
     temp.replace(path)
 
 
+def client_ids(names=(*CLIENTS, 'worldserver'), compose=BASE):
+    ids = {n: docker(*compose, 'ps', '-q', n).decode().strip() for n in names}
+    if not all(ids.values()):
+        raise ValueError('Start the local realm and clients with python3 local/run.py up')
+    return ids
+
+
+def tournament_clients(state, data):
+    base = client_ids()
+    if data.get('base_clients'):
+        return base
+    world, names, config = base['worldserver'], data['entrants'], state / 'compose.json'
+    if not config.exists():
+        realm = json.loads(docker(*BASE, 'config', '--format', 'json'))
+        client = realm['services']['client-1']
+        runtime = {k: client[k] for k in ('image', 'privileged', 'tmpfs', 'healthcheck', 'networks')}
+        services, volumes = {}, {}
+        prefix = 'T' + secrets.token_hex(3).upper()
+        for i, name in enumerate(names):
+            mounts = {name + '-workspace': '/workspace', name + '-home': '/home/node', name + '-modules': '/var/lib/docker'}
+            volumes.update(dict.fromkeys(mounts, {}))
+            services[name] = dict(runtime, volumes=[f'{v}:{dst}' for v, dst in mounts.items()] + [f'{BUILDS}:/workspace/builds:ro'],
+                                  environment=dict(WOW_ACCOUNT=prefix + str(i), WOW_PASSWORD=secrets.token_hex(8)))
+        network = dict(external=True, name=realm['networks']['game']['name'])
+        save(config, dict(services=services, volumes=volumes, networks={'game': network}))
+    compose = ('compose', '-p', data['project'], '-f', config)
+    docker(*compose, 'up', '-d', '--wait', '--wait-timeout', '240', '--no-recreate', '--pull', 'never', timeout=300)
+    ids = client_ids(names, compose)
+    if not data.get('setup_complete'):
+        subprocess.run([sys.executable, ROOT / 'local/harness/install.py', '--skip-build', '--containers', *ids.values()], check=True)
+        auth = docker('exec', '--user', 'node', base['client-1'], 'cat', '/home/node/.codex/auth.json')
+        with match_lock(wait=True), closing(Console(world)) as console:
+            for cid in ids.values():
+                docker('exec', '-i', '--user', 'node', cid, 'sh', '-ec',
+                       'umask 077; mkdir -p ~/.codex; cat > ~/.codex/auth.json', data=auth)
+                account, password = docker('exec', cid, 'printenv', 'WOW_ACCOUNT', 'WOW_PASSWORD').decode().splitlines()
+                reply = console.command(f'account create {account} {password}').lower()
+                if 'account created' not in reply and 'already exist' not in reply:
+                    raise RuntimeError(f'Could not create tournament account {account}')
+        data['setup_complete'] = True
+        save(state / 'summary.json', data)
+    return dict(ids, worldserver=world)
+
+
 def rpc(container, method, params=None, timeout=10):
     body = json.dumps(dict(jsonrpc='2.0', id=1, method=method, params=params or {}))
     reply = json.loads(docker('exec', '--user', 'node', container, 'curl', '-fsS',
@@ -41,8 +99,9 @@ def rpc(container, method, params=None, timeout=10):
 
 
 def process_running(container, name):
-    return json.loads(docker('exec', container, 'sh', '-c',
-        'pgrep -x "$1" >/dev/null && echo true || echo false', 'sh', name))
+    # Codex's persistent servers can outlive the interactive or exec client.
+    return bool(docker('exec', container, 'sh', '-c',
+        'pgrep -ax "$1" | awk \'$3 !~ /^(app|exec)-server$/\'', 'sh', name))
 
 
 def character_name(prefix='Duel'):
@@ -81,22 +140,18 @@ class Console:
             self.process.communicate()
 
 
-def run(check=False, on_ready=None):
+def run(check=False, on_ready=None, acquire_lock=True, clients=CLIENTS, containers=None):
     STATE.mkdir(parents=True, exist_ok=True)
     catalog = json.loads((BUILDS / 'index.json').read_text())
     choices = {'builds/' + entry['build']: entry for entry in catalog['builds']}
-    with (STATE / 'lock').open('w') as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        compose = ['compose', '--env-file', ROOT / 'tmp/local/.env', '-f', ROOT / 'local/compose.yaml']
-        ids = {service: docker(*compose, 'ps', '-q', service).decode().strip()
-               for service in (*CLIENTS, 'worldserver')}
-        if not all(ids.values()):
-            raise ValueError('Start the local server and both clients with local/run.py up first')
+    with match_lock(acquire_lock):
+        ids = containers or client_ids((*clients, 'worldserver'))
         plans = []
-        for client in CLIENTS:
-            selected = json.loads(docker('exec', '--user', 'node', ids[client], 'cat', '/workspace/next-match.json'))
+        for client in clients:
+            selected = json.loads(docker('exec', '--user', 'node', ids[client], 'sh', '-c',
+                'cat /workspace/next-match.json 2>/dev/null || echo null'))
             if not isinstance(selected, dict) or not isinstance(selected.get('build'), str) or selected['build'] not in choices:
-                raise ValueError(client + ': select a supplied builds/<name>/build.json')
+                raise ValueError(client + ': select a supplied builds/<name>/build.json in /workspace/next-match.json')
             account = docker('exec', ids[client], 'printenv', 'WOW_ACCOUNT').decode().strip()
             if not re.fullmatch(r'[A-Z0-9]{1,16}', account):
                 raise ValueError('Unexpected local player account name')
@@ -104,9 +159,9 @@ def run(check=False, on_ready=None):
         print(json.dumps([dict(client=c, build=e['build']) for c, _, e in plans], indent=2), flush=True)
         if check:
             return
-        if any(process_running(ids[c], 'codex') for c in CLIENTS):
+        if any(process_running(ids[c], 'codex') for c in clients):
             raise ValueError('Finish and exit Codex in both clients before starting a match')
-        for client in CLIENTS:
+        for client in clients:
             if process_running(ids[client], 'agent-wow'):
                 rpc(ids[client], 'session.logout', timeout=40)
         console = Console(ids['worldserver'])
@@ -127,7 +182,7 @@ def run(check=False, on_ready=None):
                 players.append(player)
                 print(client + ': imported ' + entry['build'] + ' as ' + name, flush=True)
             if on_ready:
-                on_ready(ids, players)
+                on_ready([ids[c] for c in clients], players)
         finally:
             errors = []
             try:

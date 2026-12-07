@@ -32,11 +32,10 @@ def winner(states, players):
     return next(iter(winners)) if winners and all(s['match'].get('winner') for s in states) else None
 
 
-def fight(ids, players, seconds):
+def fight(containers, players, seconds, output=None):
     run_id = datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ') + '-' + secrets.token_hex(3)
-    output = provision.ROOT / 'tmp/local/duels' / run_id
+    output = output or provision.ROOT / 'tmp/local/duels' / run_id
     output.mkdir(parents=True)
-    containers = [ids[c] for c in provision.CLIENTS]
     result = {'run_id': run_id, 'started_at': datetime.now(timezone.utc).isoformat(),
               'players': players, 'outcome': 'error', 'winner': None}
     started = time.monotonic()

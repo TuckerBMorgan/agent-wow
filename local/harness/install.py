@@ -17,9 +17,13 @@ def docker(*args):
 
 
 def main():
-    argparse.ArgumentParser(description=__doc__).parse_args()
-    subprocess.run(['docker', 'build', '--build-context', 'api=' + str(ROOT / 'api'),
-                    '-t', IMAGE, str(HERE)], check=True)
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--containers', nargs='+', help='Install in these existing container IDs')
+    parser.add_argument('--skip-build', action='store_true', help='Reuse the existing connector image')
+    args = parser.parse_args()
+    if not args.skip_build:
+        subprocess.run(['docker', 'build', '--build-context', 'api=' + str(ROOT / 'api'),
+                        '-t', IMAGE, str(HERE)], check=True)
     with tempfile.TemporaryDirectory(prefix='duel-module-') as directory:
         directory = Path(directory)
         container = docker('create', IMAGE).decode().strip()
@@ -28,8 +32,8 @@ def main():
         finally:
             docker('rm', container)
         docker('save', '-o', directory / 'image.tar', IMAGE)
-        for client in ('client-1', 'client-2'):
-            cid = docker('compose', '--env-file', ROOT / 'tmp/local/.env',
+        for client in args.containers or ('client-1', 'client-2'):
+            cid = client if args.containers else docker('compose', '--env-file', ROOT / 'tmp/local/.env',
                          '-f', ROOT / 'local/compose.yaml', 'ps', '-q', client).decode().strip()
             if not cid:
                 raise RuntimeError(client + ' is not running')
