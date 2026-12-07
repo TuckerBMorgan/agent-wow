@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Import the two selected canonical characters and hold the lock through their duel."""
 import fcntl
+from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
@@ -15,6 +16,17 @@ from catalog import BUILDS
 ROOT = Path(__file__).resolve().parents[1]
 STATE = ROOT / 'tmp/local/provision'
 CLIENTS = ('client-1', 'client-2')
+
+
+@contextmanager
+def match_lock(acquire=True, wait=False):
+    if not acquire:
+        yield
+        return
+    STATE.mkdir(parents=True, exist_ok=True)
+    with (STATE / 'lock').open('w') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | (0 if wait else fcntl.LOCK_NB))
+        yield
 
 
 def docker(*args, data=None, timeout=90):
@@ -41,6 +53,11 @@ def rpc(container, method, params=None, timeout=10):
 
 
 def process_running(container, name):
+    if name == 'codex':
+        # Codex's persistent server can outlive the interactive or exec client.
+        lines = docker('exec', container, 'sh', '-c', 'pgrep -ax codex || true').decode().splitlines()
+        return any(len(parts) < 3 or parts[2] not in ('app-server', 'exec-server')
+                   for parts in (line.split() for line in lines))
     return json.loads(docker('exec', container, 'sh', '-c',
         'pgrep -x "$1" >/dev/null && echo true || echo false', 'sh', name))
 
@@ -81,19 +98,23 @@ class Console:
             self.process.communicate()
 
 
-def run(check=False, on_ready=None):
-    STATE.mkdir(parents=True, exist_ok=True)
+def run(check=False, on_ready=None, acquire_lock=True, clients=CLIENTS, containers=None, state=STATE):
+    state.mkdir(parents=True, exist_ok=True)
     catalog = json.loads((BUILDS / 'index.json').read_text())
     choices = {'builds/' + entry['build']: entry for entry in catalog['builds']}
-    with (STATE / 'lock').open('w') as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    with match_lock(acquire_lock):
         compose = ['compose', '--env-file', ROOT / 'tmp/local/.env', '-f', ROOT / 'local/compose.yaml']
-        ids = {service: docker(*compose, 'ps', '-q', service).decode().strip()
-               for service in (*CLIENTS, 'worldserver')}
+        ids = containers or {service: docker(*compose, 'ps', '-q', service).decode().strip()
+                             for service in (*clients, 'worldserver')}
         if not all(ids.values()):
             raise ValueError('Start the local server and both clients with local/run.py up first')
         plans = []
-        for client in CLIENTS:
+        for client in clients:
+            selected_exists = docker('exec', '--user', 'node', ids[client], 'sh', '-c',
+                'if [ -f /workspace/next-match.json ]; then printf yes; fi').strip() == b'yes'
+            if not selected_exists:
+                raise ValueError(client + ': missing /workspace/next-match.json; '
+                    'select a supplied build and prepare modules/duel/harness.py before starting a duel')
             selected = json.loads(docker('exec', '--user', 'node', ids[client], 'cat', '/workspace/next-match.json'))
             if not isinstance(selected, dict) or not isinstance(selected.get('build'), str) or selected['build'] not in choices:
                 raise ValueError(client + ': select a supplied builds/<name>/build.json')
@@ -104,9 +125,9 @@ def run(check=False, on_ready=None):
         print(json.dumps([dict(client=c, build=e['build']) for c, _, e in plans], indent=2), flush=True)
         if check:
             return
-        if any(process_running(ids[c], 'codex') for c in CLIENTS):
+        if any(process_running(ids[c], 'codex') for c in clients):
             raise ValueError('Finish and exit Codex in both clients before starting a match')
-        for client in CLIENTS:
+        for client in clients:
             if process_running(ids[client], 'agent-wow'):
                 rpc(ids[client], 'session.logout', timeout=40)
         console = Console(ids['worldserver'])
@@ -119,7 +140,7 @@ def run(check=False, on_ready=None):
                     raise RuntimeError('Native template import failed for ' + entry['build'])
                 created.append((client, name))
                 player = dict(name=name, build='builds/' + entry['build'], template_sha256=entry['sha256'], catalog_version=catalog['version'])
-                target = STATE / (client + '-character.json')
+                target = state / (client + '-character.json')
                 save(target, player)
                 target.chmod(0o644)
                 docker('cp', target, ids[client] + ':/workspace/character.json')
@@ -127,7 +148,7 @@ def run(check=False, on_ready=None):
                 players.append(player)
                 print(client + ': imported ' + entry['build'] + ' as ' + name, flush=True)
             if on_ready:
-                on_ready(ids, players)
+                return on_ready(ids, players)
         finally:
             errors = []
             try:

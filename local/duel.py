@@ -7,6 +7,7 @@ import argparse
 from datetime import datetime, timezone
 import json
 import math
+from pathlib import Path
 import secrets
 import time
 
@@ -32,11 +33,11 @@ def winner(states, players):
     return next(iter(winners)) if winners and all(s['match'].get('winner') for s in states) else None
 
 
-def fight(ids, players, seconds):
+def fight(ids, players, seconds, clients=provision.CLIENTS, output=None):
     run_id = datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ') + '-' + secrets.token_hex(3)
-    output = provision.ROOT / 'tmp/local/duels' / run_id
+    output = Path(output) if output is not None else provision.ROOT / 'tmp/local/duels' / run_id
     output.mkdir(parents=True)
-    containers = [ids[c] for c in provision.CLIENTS]
+    containers = [ids[c] for c in clients]
     result = {'run_id': run_id, 'started_at': datetime.now(timezone.utc).isoformat(),
               'players': players, 'outcome': 'error', 'winner': None}
     started = time.monotonic()
@@ -132,6 +133,7 @@ def fight(ids, players, seconds):
     if result.get('cleanup_errors'):
         raise RuntimeError('Could not stop both harnesses; inspect result.json')
     print('Winner: ' + result['winner'] if result['winner'] else 'Draw: time limit reached', flush=True)
+    return output
 
 
 def main():
