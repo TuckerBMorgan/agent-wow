@@ -2,13 +2,16 @@
 import argparse
 from contextlib import ExitStack
 from datetime import datetime, timezone
+import hashlib
+import io
 import json
 from pathlib import Path
 import secrets
 import subprocess
+import tarfile
 import time
 
-from provision import CLIENTS, ROOT, docker, match_lock, process_running, run, save
+from provision import CLIENTS, ROOT, client_ids, docker, match_lock, process_running, run, save
 
 PROMPT = """Pick a build and build a harness to pilot that build in a 1v1 duel.
 
@@ -18,18 +21,10 @@ Read existing work and feedback before editing. Prepare the harness only: do not
 start gameplay, provision characters, run a duel, or commit or push changes.
 Finish with a short explanation of your build and combat strategy.
 """
-BASE = ('compose', '--env-file', ROOT / 'tmp/local/.env', '-f', ROOT / 'local/compose.yaml')
 
 
 def run_id():
     return datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ-') + secrets.token_hex(3)
-
-
-def base_clients():
-    ids = {name: docker(*BASE, 'ps', '-q', name).decode().strip() for name in (*CLIENTS, 'worldserver')}
-    if not all(ids.values()):
-        raise ValueError('Start the local realm and clients with python3 local/run.py up')
-    return ids
 
 
 def ready(cid):
@@ -55,6 +50,22 @@ else: raise SystemExit('No previous workspace conversation')
 """).decode().strip()
 
 
+def snapshot(cid, archive_path=None):
+    payload = docker('exec', '--user', 'node', cid, 'tar', '--exclude=__pycache__', '--exclude=node_modules',
+                     '--exclude=.git', '--exclude=.venv', '-czf', '-', '-C', '/workspace', 'modules', 'scripts', 'next-match.json')
+    if archive_path is not None:
+        archive_path.write_bytes(payload)
+    # Hash contents rather than tar timestamps; keep compatibility with saved submissions.
+    digest = hashlib.sha256()
+    with tarfile.open(fileobj=io.BytesIO(payload)) as archive:
+        for m in sorted(archive.getmembers(), key=lambda m: m.name):
+            if not m.isdir():
+                digest.update(m.name.encode() + b'\0' + m.type + b'\0')
+                digest.update(archive.extractfile(m).read() if m.isfile() else m.linkname.encode())
+                digest.update(b'\0')
+    return digest.hexdigest()
+
+
 def feedback(path):
     path = Path(path)
     result = json.loads((path / 'result.json').read_text())
@@ -64,6 +75,13 @@ def feedback(path):
             or (result['winner'] not in names if result['outcome'] == 'finished' else result['winner'] is not None)):
         raise ValueError(f'Incomplete duel result: {path}')
     return result
+
+
+def completed_result(path):
+    try:
+        return feedback(path)
+    except (OSError, KeyError, ValueError):
+        return None
 
 
 def deliver(ids, pair, path, target):
@@ -84,7 +102,7 @@ def deliver(ids, pair, path, target):
 
 
 def turns(ids, roster, sessions, prompts, directory):
-    """Start all pending turns together. Yield completed sessions; cancel siblings on failure."""
+    """Start all pending turns together. Record their session IDs; cancel siblings on failure."""
     jobs = {}
     with ExitStack() as stack:
         try:
@@ -120,7 +138,8 @@ def turns(ids, roster, sessions, prompts, directory):
                         raise ValueError(f'No Codex session ID in {log}')
                     docker('exec', '--user', 'node', cid, 'rm', '-f', pid)
                     del jobs[name]
-                    yield name, session, log.parent
+                    sessions[name] = session
+                    yield name, log.parent
                 if jobs:
                     time.sleep(0.2)
         finally:
@@ -138,30 +157,34 @@ def turns(ids, roster, sessions, prompts, directory):
                 subprocess.run(['docker', 'exec', '--user', 'node', cid, 'rm', '-f', pid], capture_output=True)
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+def parser(description):
+    parser = argparse.ArgumentParser(description=description)
     parser.add_argument('--model')
     parser.add_argument('--effort', choices=('low', 'medium', 'high'))
     parser.add_argument('--feedback', type=Path)
     parser.add_argument('--check', action='store_true')
-    args = parser.parse_args()
+    return parser
+
+
+def prepare_pair(args, check_build=False):
     with match_lock():
-        ids = base_clients()
+        ids = client_ids()
         sessions = {n: previous_session(ids[n]) for n in CLIENTS} if args.feedback else {}
-        if args.feedback:
-            feedback(args.feedback)
         if args.check:
+            if args.feedback:
+                feedback(args.feedback)
             for n in CLIENTS:
                 ready(ids[n])
+            if check_build:
+                run(check=True, acquire_lock=False)
             return
         prompts = deliver(ids, CLIENTS, args.feedback, '/workspace/feedback/' + args.feedback.resolve().name) if args.feedback else dict.fromkeys(CLIENTS, PROMPT)
         out = ROOT / 'tmp/local/preparations' / run_id()
-        for name, session, _ in turns(ids, dict.fromkeys(CLIENTS, vars(args)), sessions, prompts, out):
-            sessions[name] = session
+        list(turns(ids, dict.fromkeys(CLIENTS, vars(args)), sessions, prompts, out))
         save(out / 'sessions.json', sessions)
         run(check=True, acquire_lock=False)
         print(f'Harnesses ready. Transcripts: {out}')
 
 
 if __name__ == '__main__':
-    main()
+    prepare_pair(parser(__doc__).parse_args())
