@@ -1,235 +1,319 @@
-"""Shared client-side adapter. Agent-written code lives in /harness/harness.py."""
+"""Shared duel connector: tracks client-visible 3.3.5a state and calls the agent's start and tick."""
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 import json
 import os
-from pathlib import Path
 import struct
+import sys
 import threading
 import time
+import traceback
+import zlib
 
 import grpc
 from google.protobuf.empty_pb2 import Empty
 from google.protobuf.struct_pb2 import Struct
-from grpc_health.v1 import health, health_pb2, health_pb2_grpc
+from grpc_health.v1 import health, health_pb2_grpc
 from api.module.v1.session_pb2 import SendPacketRequest
 from api.module.v1.session_pb2_grpc import SessionStub
 import connector_pb2_grpc
-from runner import Runner, TICK_MS
-from state import State, Reader, movement
+
+TICK = 0.1
+MOVES = {*range(0xb5, 0xc2), 0xda, 0xee}  # MSG_MOVE_* packets: a packed mover GUID, then movement info.
+
+
+class Reader:
+    def __init__(self, data):
+        self.data, self.pos = data, 0
+
+    def read(self, fmt):
+        """Unpack little-endian values; pad codes such as 4x skip bytes."""
+        values = struct.unpack_from('<' + fmt, self.data, self.pos)
+        self.pos += struct.calcsize('<' + fmt)
+        return values[0] if len(values) == 1 else values
+
+    def guid(self):
+        mask = self.read('B')
+        return sum(self.read('B') << 8 * i for i in range(8) if mask >> i & 1)
 
 
 def packed(guid):
     octets = guid.to_bytes(8, 'little')
-    return bytes([sum(1 << i for i, b in enumerate(octets) if b)]) + bytes(b for b in octets if b)
+    return bytes([sum(1 << i for i, octet in enumerate(octets) if octet), *filter(None, octets)])
 
 
-class Connector(connector_pb2_grpc.DuelServicer):
-    def __init__(self, session=None, guid=None, name=None, harness='/harness/harness.py'):
-        self.session = session or SessionStub(grpc.insecure_channel('unix:' + os.environ['AGENT_WOW_SESSION_SOCKET']))
-        self.state = State(guid if guid is not None else int(os.environ['AGENT_WOW_CHARACTER_GUID']),
-                           name if name is not None else os.environ['AGENT_WOW_CHARACTER_NAME'])
-        self.harness = harness
-        self.lock, self.control = threading.RLock(), threading.Lock()
-        self.events, self.sequence = deque(maxlen=256), 0
-        self.runner, self.arbiter, self.starts_at = None, None, None
+def movement(r):
+    """Read movement info; return its flags and [x, y, z, orientation]."""
+    flags, extra = r.read('IH4x')
+    position = list(r.read('4f'))
+    if flags & 0x200:  # On a transport.
+        r.guid()
+        r.read('25x' if extra & 0x400 else '21x')
+    # Fall time, then optional pitch, jump and spline elevation.
+    r.read('%dx' % (4 + 4 * bool(flags & 0x2200000 or extra & 0x20) + 16 * bool(flags & 0x1000) + 4 * bool(flags & 0x4000000)))
+    return flags, position
+
+
+def placement(r):
+    """Skip the movement block of an object update; return the object's position if it has one."""
+    flags, position = r.read('H'), None
+    if flags & 0x20:  # Living: movement info, nine speeds, and any spline.
+        moving, position = movement(r)
+        r.read('36x')
+        if moving & 0x8000000:
+            spline = r.read('I')
+            r.read('%dx' % (28 + (4 if spline & 0x20000 else 8 if spline & 0x10000 else 12 if spline & 0x8000 else 0)))
+            r.read('%dx' % (r.read('I') * 12 + 13))
+    elif flags & 0x100:  # Positioned relative to a transport.
+        r.guid()
+        position = list(r.read('3f12xf4x'))
+    elif flags & 0x40:
+        position = list(r.read('4f'))
+    r.read('%dx' % (4 * bool(flags & 8) + 4 * bool(flags & 0x10)))
+    if flags & 4:
+        r.guid()
+    r.read('%dx' % (4 * bool(flags & 2) + 8 * bool(flags & 0x80) + 8 * bool(flags & 0x200)))
+    return position
+
+
+def fields(r):
+    masks = [r.read('I') for _ in range(r.read('B'))]
+    return {32 * block + bit: r.read('I') for block, mask in enumerate(masks) for bit in range(32) if mask >> bit & 1}
+
+
+def load(context):
+    """Import the agent's harness and start it; runs on the callback thread."""
+    sys.path.insert(0, '/harness')
+    import harness
+    return harness.tick, harness.start(context)
+
+
+class Duel(connector_pb2_grpc.DuelServicer):
+    def __init__(self):
+        self.session = SessionStub(grpc.insecure_channel('unix:' + os.environ['AGENT_WOW_SESSION_SOCKET']))
+        self.guid, self.name = int(os.environ['AGENT_WOW_CHARACTER_GUID']), os.environ['AGENT_WOW_CHARACTER_NAME']
+        self.lock, self.stopped = threading.RLock(), threading.Event()
+        self.map_id = self.position = self.arbiter = self.starts_at = None
+        self.players, self.spells, self.cooldowns = {}, set(), {}
+        self.events, self.casts, self.ticks, self.error = deque(maxlen=256), 0, 0, ''
         self.match = {'phase': 'waiting', 'opponent': None, 'winner': None}
-        self.error = ''
+        self.stopped.set()
 
-    def send(self, opcode, data):
-        self.session.SendPacket(SendPacketRequest(opcode=opcode, payload=data), timeout=1)
-        with self.lock:
-            self.events.append({'direction': 'out', 'opcode': opcode, 'payload_hex': data.hex()})
-            if 0xb5 <= opcode <= 0xc1 or opcode in (0xda, 0xee):
-                reader = Reader(data)
-                if reader.guid() == self.state.guid:
-                    self.state.position = movement(reader)
+    def track(self, opcode, data):
+        """Update client-visible state from one server packet."""
+        r, now = Reader(data), time.monotonic()
+        if opcode == 0x236:  # SMSG_LOGIN_VERIFY_WORLD
+            self.map_id, *self.position = r.read('I4f')
+        elif opcode == 0x12a:  # SMSG_INITIAL_SPELLS: known spells, then cooldown records.
+            self.spells = {r.read('I2x') for _ in range(r.read('xH'))}
+            r.read('2x')
+            while r.pos < len(data):
+                spell, duration, category = r.read('I4x2I')
+                self.cooldowns[spell] = now + max(duration, category) / 1000
+        elif opcode == 0x134:  # SMSG_SPELL_COOLDOWN
+            owner = r.read('Qx')
+            while r.pos < len(data):
+                spell, duration = r.read('2I')
+                if owner == self.guid:
+                    self.cooldowns[spell] = now + duration / 1000
+        elif opcode in (0xa9, 0x1f6):  # SMSG_UPDATE_OBJECT, SMSG_COMPRESSED_UPDATE_OBJECT
+            r = Reader(zlib.decompress(data[4:])) if opcode == 0x1f6 else r
+            for _ in range(r.read('I')):
+                kind = r.read('B')
+                if kind > 5:
+                    raise ValueError('Unknown object update type')
+                if kind > 3:  # GUID lists: objects out of range (4) or near (5).
+                    for _ in range(r.read('I')):
+                        guid = r.guid()
+                        if kind == 4:
+                            self.players.pop(guid, None)
+                    continue
+                guid = r.guid()
+                if kind > 1 and r.read('B') == 4:  # A created object that is a player.
+                    self.players[guid] = {'fields': {}, 'position': None, 'updated_at': now}
+                position = placement(r) if kind else None
+                values = fields(r) if kind != 1 else {}
+                if guid in self.players:
+                    self.players[guid]['fields'].update(values)
+                    self.seen(guid, position, now)
+        elif opcode == 0xaa:  # SMSG_DESTROY_OBJECT
+            self.players.pop(r.read('Q'), None)
+        elif opcode in MOVES:
+            self.seen(r.guid(), movement(r)[1], now)
 
-    def cast(self, spell, target):
-        self.sequence = (self.sequence + 1) % 256
-        self.send(0x12e, struct.pack('<BIBI', self.sequence, spell, 0, 2) + packed(target))
+    def seen(self, guid, position, now):
+        if guid in self.players:
+            self.players[guid]['updated_at'] = now
+            if position:
+                self.players[guid]['position'] = position
+                if guid == self.guid:
+                    self.position = position
+
+    def view(self, guid):
+        """What this client knows about a player; None where nothing has been observed."""
+        player = self.players.get(guid)
+        values = player['fields'] if player else {}
+        field = lambda index: values.get(index, 0) if player else None
+        power = field(23) >> 24 & 0xff if player else None  # UNIT_FIELD_BYTES_0 holds the power type.
+        return {'guid': str(guid), 'known': player is not None,
+                'position': self.position if guid == self.guid else player and player['position'],
+                'health': field(24), 'max_health': field(32), 'power_type': power,
+                'power': field(25 + power) if player and power < 7 else None,
+                'max_power': field(33 + power) if player and power < 7 else None, 'flags': field(59),
+                'age_ms': (time.monotonic() - player['updated_at']) * 1000 if player else None, 'fields': values}
+
+    def state(self):
+        if self.match['phase'] == 'countdown' and time.monotonic() >= self.starts_at:
+            self.match['phase'] = 'fighting'
+        opponent = self.match['opponent']
+        return {'self': self.view(self.guid), 'opponent': self.view(opponent) if opponent else None,
+                'map_id': self.map_id, 'match': dict(self.match)}
+
+    def ready(self):
+        return bool(self.position and self.spells and self.guid in self.players)
 
     def snapshot(self):
+        """One observation for the harness; takes the packets seen since the previous one."""
         with self.lock:
-            if self.starts_at is not None and time.monotonic() >= self.starts_at and self.match['phase'] == 'countdown':
-                self.match['phase'] = 'fighting'
-            result = {'self': self.state.player(self.state.guid),
-                      'opponent': self.state.player(self.match['opponent']) if self.match['opponent'] else None,
-                      'map_id': self.state.map_id, 'match': dict(self.match),
-                      'spells': sorted(self.state.spells),
-                      'cooldowns': {str(s): max(0, (end - time.monotonic()) * 1000) for s, end in self.state.cooldowns.items()},
-                      'events': list(self.events)}
+            now = time.monotonic()
+            result = dict(self.state(), spells=sorted(self.spells), events=list(self.events),
+                          cooldowns={str(spell): max(0, (end - now) * 1000) for spell, end in self.cooldowns.items()})
             self.events.clear()
-            # Do not pass references to mutable packet state outside the lock.
-            return json.loads(json.dumps(result))
+            return json.loads(json.dumps(result))  # A private copy with JSON types.
+
+    def send(self, opcode, payload=b''):
+        self.session.SendPacket(SendPacketRequest(opcode=opcode, payload=payload), timeout=1)
+        with self.lock:
+            self.events.append({'direction': 'out', 'opcode': opcode, 'payload_hex': payload.hex()})
+            if opcode in MOVES:  # The server does not echo this client's own movement.
+                r = Reader(payload)
+                if r.guid() == self.guid:
+                    self.position = movement(r)[1]
+
+    def cast(self, spell, target):
+        self.casts = (self.casts + 1) % 256
+        self.send(0x12e, struct.pack('<BIBI', self.casts, spell, 0, 2) + packed(target))  # CMSG_CAST_SPELL on a unit.
 
     def execute(self, actions):
+        """Send one tick's actions; a malformed action raises from its encoder and ends the match."""
         if not isinstance(actions, list) or len(actions) > 32:
-            raise ValueError('Invalid action batch')
-        encoded = []
+            raise ValueError('tick must return a list of at most 32 actions; return [] to do nothing')
         with self.lock:
-            opponent, phase = self.match['opponent'], self.match['phase']
+            opponent, fighting = self.match['opponent'], self.match['phase'] == 'fighting'
         for action in actions:
-            if not isinstance(action, dict):
-                raise ValueError('Actions must be objects')
-            kind = action.get('type')
-            target = action.get('target', 'opponent')
-            target = self.state.guid if target == 'self' else opponent if target == 'opponent' else int(target)
-            if kind in ('cast', 'attack', 'target') and (type(target) is not int or not 0 < target < 2**64):
-                raise ValueError('Action needs a valid target GUID')
-            if kind == 'cast':
-                spell = action.get('spell_id')
-                if type(spell) is not int or not 0 < spell < 2**32:
-                    raise ValueError('cast needs an integer spell_id')
-                if phase != 'fighting' and target != self.state.guid:
-                    raise ValueError('Opponent casts must wait for the duel to start')
-                encoded.append(('cast', spell, target))
-            elif kind in ('attack', 'target'):
-                if kind == 'attack' and phase != 'fighting':
-                    raise ValueError('Attacks must wait for the duel to start')
-                encoded.append((0x141 if kind == 'attack' else 0x13d, struct.pack('<Q', target)))
-            elif kind == 'stop_attack':
-                encoded.append((0x142, b''))
-            elif kind == 'packet':
-                opcode = action.get('opcode')
-                data = bytes.fromhex(action.get('payload_hex', ''))
-                if type(opcode) is not int or not 0 < opcode < 0x51f or len(data) > 32768:
-                    raise ValueError('Invalid packet action')
-                encoded.append((opcode, data))
-            else:
-                raise ValueError('Unknown action type: ' + str(kind))
-        for action in encoded:
-            if self.runner and self.runner.stopped.is_set():
+            kind, target = action['type'], action.get('target', 'opponent')
+            target = self.guid if target == 'self' else opponent if target == 'opponent' else int(target)
+            if not fighting and (kind == 'attack' or kind == 'cast' and target != self.guid):
+                raise ValueError('Attacks and opponent casts must wait for the duel to start')
+            if self.stopped.is_set():
                 break
-            if action[0] == 'cast':
-                self.cast(action[1], action[2])
-            else:
-                self.send(*action)
+            if kind == 'cast':
+                self.cast(action['spell_id'], target)
+            elif kind == 'packet':
+                self.send(action['opcode'], bytes.fromhex(action.get('payload_hex', '')))
+            else:  # CMSG_ATTACKSWING, CMSG_SET_SELECTION and CMSG_ATTACKSTOP
+                opcode = {'attack': 0x141, 'target': 0x13d, 'stop_attack': 0x142}[kind]
+                self.send(opcode, b'' if kind == 'stop_attack' else struct.pack('<Q', target))
 
-    def fail(self, reason):
+    def halt(self, phase, error=''):
+        """Stop calling the harness and forfeit a duel that is still in progress."""
         with self.lock:
-            self.error, self.match['phase'] = reason, 'failed'
-            if self.runner:
-                self.runner.stopped.set()
-        self.cancel_duel()
-
-    def cancel_duel(self):
-        with self.lock:
-            arbiter, self.arbiter = self.arbiter, None
+            self.match['phase'], self.error, arbiter, self.arbiter = phase, error or self.error, self.arbiter, None
+        self.stopped.set()
         if arbiter:
-            self.send(0x16d, arbiter)
+            self.send(0x16d, arbiter)  # CMSG_DUEL_CANCELLED
+
+    def run(self, stopped, context):
+        pool = ThreadPoolExecutor(1)  # A callback that overruns is abandoned on this thread.
+        try:
+            tick, memory = pool.submit(load, context).result(5)
+            started = previous = deadline = time.monotonic()
+            while not stopped.wait(deadline - time.monotonic()):
+                now = time.monotonic()
+                observation = dict(self.snapshot(), tick={'index': self.ticks, 'dt_ms': (now - previous) * 1000,
+                                                          'elapsed_ms': (now - started) * 1000})
+                actions = pool.submit(tick, observation, memory).result(TICK)
+                if stopped.is_set():
+                    break
+                self.execute(actions)
+                self.ticks, previous, deadline = self.ticks + 1, now, deadline + TICK
+                if deadline < time.monotonic():
+                    deadline = time.monotonic() + TICK
+        except BaseException as error:
+            if not stopped.is_set():
+                late = isinstance(error, TimeoutError)
+                self.halt('failed', 'harness callback exceeded its time limit' if late else traceback.format_exc())
 
     def Prepare(self, request, context):
-        with self.control:
-            if self.runner and not self.runner.stopped.is_set():
-                context.abort(grpc.StatusCode.FAILED_PRECONDITION, 'Stop the previous match before preparing again')
-            if self.runner:
-                self.runner.close()
-            with self.lock:
-                if not self.state.ready:
-                    context.abort(grpc.StatusCode.FAILED_PRECONDITION, 'Initial character state is not ready')
-                opponent = int(request['opponent'])
-                if not 0 < opponent < 2**64 or opponent == self.state.guid:
-                    context.abort(grpc.StatusCode.INVALID_ARGUMENT, 'Invalid opponent GUID')
-                self.match = {'phase': 'preparing', 'opponent': opponent, 'winner': None}
-                self.error, self.starts_at, self.arbiter = '', None, None
-                self.events.clear()
-                initial = self.snapshot()
-            build = None
-            selected = os.environ.get('SELECTED_BUILD')
-            if selected:
-                path = (Path('/builds') / Path(selected).relative_to('builds')).resolve()
-                if not path.is_relative_to('/builds'):
-                    context.abort(grpc.StatusCode.INVALID_ARGUMENT, 'Selected build escapes library')
-                build = json.loads(path.read_text())
-            self.runner = Runner(self.harness, self.snapshot, self.execute, self.fail)
-            try:
-                self.runner.start({'build': build, 'initial': initial, 'tick_ms': TICK_MS})
-            except Exception as error:
-                self.fail(str(error))
-                context.abort(grpc.StatusCode.FAILED_PRECONDITION, self.error)
+        opponent = int(request['opponent'])
+        with self.lock:
+            if not self.ready() or not 0 < opponent < 2**64 or opponent == self.guid:
+                context.abort(grpc.StatusCode.FAILED_PRECONDITION, 'Prepare needs a ready character and another player GUID')
+            self.stopped.set()
+            self.stopped = stopped = threading.Event()
+            self.match, self.error, self.ticks = {'phase': 'preparing', 'opponent': opponent, 'winner': None}, '', 0
+            self.arbiter = self.starts_at = None
+            self.events.clear()
+            build = os.environ.get('SELECTED_BUILD')
+            start = {'build': json.load(open('/' + build)) if build else None, 'initial': self.snapshot(), 'tick_ms': 100}
+        threading.Thread(target=self.run, args=(stopped, start), daemon=True).start()
         return Empty()
 
     def Challenge(self, request, context):
-        with self.control:
-            if not self.runner or self.runner.stopped.is_set() or self.match['phase'] != 'preparing':
+        with self.lock:
+            if self.stopped.is_set() or self.match['phase'] != 'preparing':
                 context.abort(grpc.StatusCode.FAILED_PRECONDITION, 'Prepare the harness first')
             self.cast(7266, self.match['opponent'])
         return Empty()
 
     def Status(self, request, context):
         with self.lock:
-            result = Struct()
-            result.update(json.loads(json.dumps({'ready': self.state.ready, 'prepared': self.runner is not None and not self.runner.stopped.is_set(),
-                           'tick_ms': TICK_MS, 'ticks': self.runner.ticks if self.runner else 0,
-                           'match': dict(self.match), 'error': self.error, 'name': self.state.name,
-                           'map_id': self.state.map_id, 'self': self.state.player(self.state.guid),
-                           'opponent': self.state.player(self.match['opponent']) if self.match['opponent'] else None})))
-            return result
+            reply = Struct()
+            reply.update(json.loads(json.dumps(dict(
+                self.state(), ready=self.ready(), prepared=not self.stopped.is_set(), tick_ms=100, ticks=self.ticks,
+                error=self.error, name=self.name))))
+            return reply
 
     def OnPacket(self, packet, context):
         op, data = packet.opcode, packet.payload
-        reply = None
         try:
             with self.lock:
-                self.state.packet(op, data)
+                self.track(op, data)
                 self.events.append({'direction': 'in', 'opcode': op, 'payload_hex': data.hex()})
-                if op == 0x167 and self.match['opponent']:
-                    arbiter, challenger = struct.unpack_from('<QQ', data)
-                    if challenger in (self.state.guid, self.match['opponent']):
-                        self.arbiter = struct.pack('<Q', arbiter)
-                        if challenger == self.match['opponent']:
-                            reply = (0x16c, self.arbiter)
-                elif op == 0x2b7 and self.match['opponent']:
+                opponent = self.match['opponent']
+                if op == 0x167 and opponent:  # SMSG_DUEL_REQUESTED: arbiter, challenger.
+                    challenger = struct.unpack_from('<Q', data, 8)[0]
+                    if challenger in (self.guid, opponent):
+                        self.arbiter = data[:8]
+                        if challenger == opponent:
+                            self.send(0x16c, self.arbiter)  # CMSG_DUEL_ACCEPTED
+                elif op == 0x2b7 and opponent:  # SMSG_DUEL_COUNTDOWN
                     self.match['phase'] = 'countdown'
                     self.starts_at = time.monotonic() + struct.unpack('<I', data)[0] / 1000
-                elif op == 0x16b and self.state.name.encode() in data[1:].split(b'\0')[:2]:
+                elif op == 0x16b and self.name.encode() in data[1:].split(b'\0')[:2]:  # SMSG_DUEL_WINNER: winner, loser.
                     self.match.update(phase='finished', winner=data[1:].split(b'\0')[0].decode())
                     self.arbiter = None
-                    if self.runner:
-                        self.runner.stopped.set()
-                elif op == 0x16a and data == b'\0':
+                    self.stopped.set()
+                elif op == 0x16a and data == b'\0':  # SMSG_DUEL_COMPLETE without a winner.
                     self.match['phase'] = 'finished'
-                    if self.runner:
-                        self.runner.stopped.set()
-                elif op == 0x130 and struct.unpack_from('<I', data, 1)[0] == 7266:
-                    self.error = 'Duel request rejected: ' + str(data[5])
-                    self.match['phase'] = 'failed'
-                    if self.runner:
-                        self.runner.stopped.set()
-            if op == 0x3e:
-                self.send(0xdc, b'')  # MSG_MOVE_WORLDPORT_ACK.
-            if reply:
-                self.send(*reply)
-        except (ValueError, struct.error, IndexError) as error:
-            self.fail('World packet ' + hex(op) + ' decode failed: ' + str(error))
+                    self.stopped.set()
+                elif op == 0x130 and struct.unpack_from('<I', data, 1)[0] == 7266:  # SMSG_CAST_FAILED for the duel request.
+                    self.match['phase'], self.error = 'failed', 'Duel request rejected: ' + str(data[5])
+                    self.stopped.set()
+        except (ValueError, IndexError, struct.error, zlib.error) as error:
+            self.halt('failed', 'World packet ' + hex(op) + ' decode failed: ' + str(error))
         return Empty()
 
     def Stop(self, request, context):
-        with self.control:
-            if self.runner:
-                self.runner.close()
-            self.cancel_duel()
-            with self.lock:
-                self.match['phase'] = 'finished'
+        self.halt('finished')
         return Empty()
-
-    def Cancel(self, request, context):
-        return self.Stop(request, context)
-
-
-def main():
-    server = grpc.server(ThreadPoolExecutor(max_workers=4))
-    connector_pb2_grpc.add_DuelServicer_to_server(Connector(), server)
-    healthy = health.HealthServicer()
-    health_pb2_grpc.add_HealthServicer_to_server(healthy, server)
-    healthy.set('', health_pb2.HealthCheckResponse.SERVING)
-    path = os.environ['AGENT_WOW_MODULE_SOCKET']
-    server.add_insecure_port('unix:' + path)
-    server.start()
-    os.chmod(path, 0o666)
-    server.wait_for_termination()
 
 
 if __name__ == '__main__':
-    main()
+    server = grpc.server(ThreadPoolExecutor(4))
+    connector_pb2_grpc.add_DuelServicer_to_server(Duel(), server)
+    health_pb2_grpc.add_HealthServicer_to_server(health.HealthServicer(), server)
+    server.add_insecure_port('unix:' + os.environ['AGENT_WOW_MODULE_SOCKET'])
+    server.start()
+    os.chmod(os.environ['AGENT_WOW_MODULE_SOCKET'], 0o666)
+    server.wait_for_termination()
