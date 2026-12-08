@@ -10,5 +10,4 @@ service Duel {
   rpc Status(google.protobuf.Struct) returns (google.protobuf.Struct);
   rpc OnPacket(agentwow.module.v1.WorldPacket) returns (google.protobuf.Empty);
   rpc Stop(google.protobuf.Empty) returns (google.protobuf.Empty);
-  rpc Cancel(google.protobuf.Empty) returns (google.protobuf.Empty);
 }

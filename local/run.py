@@ -8,51 +8,42 @@ After both agents select builds and write harnesses, exit Codex and run local/du
 Inspect: python3 local/run.py ps; stop: python3 local/run.py down
 Workspaces and logins persist until their Docker volumes are removed.
 """
+import hashlib
 import os
 from pathlib import Path
-import secrets
+import shutil
 import subprocess
 import sys
 
-from catalog import BUILDS, fetch
+ROOT = Path(__file__).resolve().parents[1]
+STATE = ROOT / 'tmp/local'
+CATALOG = 'd199b79cbe6ae1627410df841a3aa1d06ccd3611ebbc7eaae34bba8ea291c19b'  # sha256 of the character catalog archive.
+WORKSPACE = '02c60989141dc6027784a2920386bfd39c111e4a'  # Revision of the agents' duel workspace.
+BUILDS, CLONE = STATE / 'builds' / CATALOG, STATE / 'duel-workspace'
 
 
-root = Path(__file__).resolve().parents[1]
-state = root / "tmp/local"
-state.mkdir(parents=True, exist_ok=True, mode=0o700)
-os.umask(0o077)
-env_file = state / ".env"
-if not env_file.exists():
-    values = {"LOCAL_DB_PASSWORD": secrets.token_hex(24),
-              "LOCAL_ALPHA_PASSWORD": secrets.token_hex(8),
-              "LOCAL_BETA_PASSWORD": secrets.token_hex(8)}
-    env_file.write_text("".join(f"{key}={value}\n" for key, value in values.items()))
-values = dict(line.split("=", 1) for line in env_file.read_text().splitlines())
-values['DUEL_BUILDS'] = str(BUILDS)
-env_file.write_text(''.join(f'{key}={value}\n' for key, value in values.items()))
-(state / "accounts.txt").write_text(
-    f"account create LOCALALPHA {values['LOCAL_ALPHA_PASSWORD']}\n"
-    f"account create LOCALBETA {values['LOCAL_BETA_PASSWORD']}\n")
-compose = ["docker", "compose", "--env-file", str(env_file), "-f", str(root / "local/compose.yaml")]
-args = sys.argv[1:] or ["up"]
-if args == ["up"]:
-    fetch()
-    duel = state / "duel-workspace"
-    revision = "02c60989141dc6027784a2920386bfd39c111e4a"
-    if not duel.exists():
-        subprocess.run(["git", "clone", "--depth", "1",
-                        "https://github.com/TuckerBMorgan/agent-wow-workspace-1v1-arena.git", str(duel)], check=True)
-    head = subprocess.run(["git", "-C", str(duel), "rev-parse", "HEAD"],
-                          capture_output=True, text=True, check=True).stdout.strip()
-    if head != revision:
-        subprocess.run(["git", "-C", str(duel), "fetch", "--depth", "1", "origin", revision], check=True)
-        subprocess.run(["git", "-C", str(duel), "checkout", "-B", "main", "FETCH_HEAD"], check=True)
-    if "WORKSPACE_IMAGE" not in os.environ:
-        subprocess.run(["docker", "build", "-t", "agent-wow-workspace:local",
-                        "--build-arg", "WORKSPACE_REF=4d50bd316ae2498314f9ee5f4edcdaad7b06c216",
-                        "-f", "runtime/Dockerfile", "."], cwd=root, check=True)
-    subprocess.run(compose + ["build", "client-1"], check=True)
-    subprocess.run(compose + ["up", "-d", "--wait", "--wait-timeout", "1800"], check=True)
-    subprocess.run([sys.executable, str(root / "local/harness/install.py")], check=True)
-    raise SystemExit(0)
-os.execvp("docker", compose + args)
+def run(*command, **options):
+    return subprocess.run([str(part) for part in command], check=True, **options)
+
+
+os.environ['DUEL_BUILDS'] = str(BUILDS)
+compose = ['docker', 'compose', '--project-name', 'agent-wow-local', '--project-directory', str(ROOT),
+           '-f', str(ROOT / 'runtime/compose.yaml'), '-f', str(ROOT / 'local/compose.yaml')]
+if sys.argv[1:] not in ([], ['up']):
+    os.execvp('docker', compose + sys.argv[1:])
+BUILDS.parent.mkdir(parents=True, exist_ok=True)
+if not BUILDS.exists():
+    run('aws', 's3api', 'get-object', '--region', 'us-west-2', '--bucket', 'agent-wow-duel-builds-7edcf3cd7078',
+        '--key', 'catalog/builds-v1.tar.gz', '--version-id', '80r43x7UAohIm1p.p0BH1SlQh76XycbR',
+        STATE / 'builds.tar.gz', stdout=subprocess.DEVNULL)
+    if hashlib.sha256((STATE / 'builds.tar.gz').read_bytes()).hexdigest() != CATALOG:
+        raise SystemExit('Character catalog checksum does not match the pinned version')
+    shutil.unpack_archive(STATE / 'builds.tar.gz', STATE / 'unpacked')
+    (STATE / 'unpacked/builds').rename(BUILDS)
+if subprocess.run(['git', '-C', str(CLONE), 'rev-parse', 'HEAD'], capture_output=True, text=True).stdout.strip() != WORKSPACE:
+    run('git', 'init', '--quiet', CLONE)
+    run('git', '-C', CLONE, 'fetch', '--depth', '1', 'https://github.com/TuckerBMorgan/agent-wow-workspace-1v1-arena.git', WORKSPACE)
+    run('git', '-C', CLONE, 'checkout', '--quiet', '-B', 'main', 'FETCH_HEAD')
+run('docker', 'build', '-t', 'agent-wow-workspace:local', '--build-arg', 'WORKSPACE_REF=4d50bd316ae2498314f9ee5f4edcdaad7b06c216',
+    '-f', ROOT / 'runtime/Dockerfile', ROOT)
+run(*compose, 'up', '--detach', '--build', '--wait', '--wait-timeout', '1800')

@@ -1,9 +1,8 @@
 services:
   module:
     image: agent-wow-harness:local
+    build: {context: /opt/connector, dockerfile_inline: "FROM scratch\nCOPY . /"}  # Its files ship in the client image.
+    command: [python, -u, /duel/connector.py]
     network_mode: none
-    environment:
-      SELECTED_BUILD: ${AGENT_WOW_SELECTED_BUILD:-}
-    volumes:
-      - .:/harness:ro
-      - ../../builds:/builds:ro
+    environment: {SELECTED_BUILD: "${AGENT_WOW_SELECTED_BUILD:-}"}
+    volumes: [".:/harness:ro", "../../builds:/builds:ro"]

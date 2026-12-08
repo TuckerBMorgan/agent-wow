@@ -1,4 +1,4 @@
-"""Edit only start and tick. Callbacks run in a separate process.
+"""Edit only start and tick. The shared connector calls them on a thread of its own.
 
 start(context) runs once per Prepare, after login and initial state are ready.
 Return any private memory; tick(observation, memory) receives that same object.
