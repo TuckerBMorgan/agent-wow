@@ -4,10 +4,16 @@ import "api/module/v1/session.proto";
 import "google/protobuf/empty.proto";
 import "google/protobuf/struct.proto";
 
+// The duel module's API; module.yaml maps each call to a control API method, a hook or the packet stream.
 service Duel {
+  // Start the harness. Request: {"opponent": "<GUID>"}.
   rpc Prepare(google.protobuf.Struct) returns (google.protobuf.Empty);
+  // Send the duel request to the prepared opponent.
   rpc Challenge(google.protobuf.Empty) returns (google.protobuf.Empty);
+  // The match phase, both fighters as this client sees them, the tick count and any error.
   rpc Status(google.protobuf.Struct) returns (google.protobuf.Struct);
+  // One subscribed world packet.
   rpc OnPacket(agentwow.module.v1.WorldPacket) returns (google.protobuf.Empty);
+  // The before_logout hook: stop the harness.
   rpc Stop(google.protobuf.Empty) returns (google.protobuf.Empty);
 }

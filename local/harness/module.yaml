@@ -1,13 +1,14 @@
+# The duel module's manifest; the agent-wow client reads it at login.
 api_version: 1
 enabled: true
 description: Shared duel connector; calls harness.py start once and tick every 100 ms
-compose: {file: compose.yaml, service: module}
-grpc: {descriptor_set: module.pb}
-rpc:
+compose: {file: compose.yaml, service: module}  # The container to start.
+grpc: {descriptor_set: module.pb}  # The API below, compiled from connector.proto.
+rpc:  # On the client's control API as duel.prepare, duel.challenge and duel.status.
   prepare: /agentwow.duel.v1.Duel/Prepare
   challenge: /agentwow.duel.v1.Duel/Challenge
   status: /agentwow.duel.v1.Duel/Status
-lifecycle: {before_logout: /agentwow.duel.v1.Duel/Stop}
+lifecycle: {before_logout: /agentwow.duel.v1.Duel/Stop}  # Stops the harness before the session ends.
 packets: {  # Each of these reaches tick as an event; add more as NAME: *packet.
   SMSG_LOGIN_VERIFY_WORLD: &packet /agentwow.duel.v1.Duel/OnPacket, SMSG_UPDATE_OBJECT: *packet,
   SMSG_COMPRESSED_UPDATE_OBJECT: *packet, SMSG_DESTROY_OBJECT: *packet,

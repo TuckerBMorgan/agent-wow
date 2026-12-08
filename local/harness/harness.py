@@ -22,8 +22,8 @@ start is for local setup. Check observation['match']['phase'] before attacking.
 
 
 def start(context):
-    return {}
+    return {}  # The memory object every tick receives.
 
 
 def tick(observation, memory):
-    return []
+    return []  # No actions this tick.

@@ -15,11 +15,12 @@ import select
 import subprocess
 import time
 
-STATE = Path(__file__).resolve().parents[1] / 'tmp/local'
-CLIENTS = ('client-1', 'client-2')
+STATE = Path(__file__).resolve().parents[1] / 'tmp/local'  # The match lock and the results.
+CLIENTS = ('client-1', 'client-2')  # Compose service names; client-1 sends the duel request.
 
 
 def docker(*args, data=None, check=True):
+    """Run a docker command and return its output; a failure raises unless check is off."""
     result = subprocess.run(['docker', *map(str, args)], input=data, capture_output=True, timeout=90)
     if check and result.returncode:
         raise RuntimeError('Docker operation failed: ' + str(args[0]))
@@ -27,6 +28,7 @@ def docker(*args, data=None, check=True):
 
 
 def rpc(container, method, params=None, timeout=10):
+    """Call a client's control API from inside its container."""
     body = json.dumps(dict(jsonrpc='2.0', id=1, method=method, params=params or {}))
     reply = json.loads(docker('exec', '--user', 'node', container, 'curl', '-fsS', '--max-time', timeout,
                               '-H', 'Content-Type: application/json', '-d', body, 'http://127.0.0.1:8086/rpc'))
@@ -36,11 +38,13 @@ def rpc(container, method, params=None, timeout=10):
 
 
 def logout(container):
+    """End the client's game session, if it has one."""
     if docker('exec', container, 'pgrep', '-x', 'agent-wow', check=False):
         rpc(container, 'session.logout', timeout=40)
 
 
 def name(prefix='Duel'):
+    """A random 12-letter character name from lower-case consonants, each used at most once."""
     return prefix + ''.join(secrets.SystemRandom().sample('bcdfhjklmnpqrstvwxyz', 12 - len(prefix)))
 
 
@@ -48,10 +52,12 @@ class Console:
     """The world server's console, over docker attach."""
 
     def __init__(self, container):
+        # --sig-proxy=false: Ctrl-C in this script must not be passed on to the server.
         self.process = subprocess.Popen(['docker', 'attach', '--sig-proxy=false', container],
                                         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
 
     def __call__(self, command):
+        """Run one console command; return what the server printed until it finished."""
         fence = name('Fence')  # Looking up a player who cannot exist marks the end of the reply.
         self.process.stdin.write(f'{command}\npinfo {fence}\n'.encode())
         self.process.stdin.flush()
@@ -68,6 +74,7 @@ class Console:
 def staged(state, player):
     """Whether the imported fighter stands on the arena floor with full health and resources."""
     me = state['self']
+    # Rage (1) and runic power (6) start empty; the coordinates are the arena floor on map 0.
     return (state['ready'] and state['name'] == player['name'] and state['map_id'] == 0 and me['health']
             and me['health'] == me['max_health'] and me['power'] == (0 if me['power_type'] in (1, 6) else me['max_power'])
             and math.dist(me['position'][:2], (-13277.4, 127.372)) < 5)
@@ -82,6 +89,7 @@ def winner(states, players):
 
 
 def fight(containers, players, seconds, output):
+    """Run one match between two logged-in fighters; write result.json and states.jsonl into output."""
     output.mkdir(parents=True)
     started, states = time.monotonic(), []
     result = dict(run_id=output.name, started_at=datetime.now(timezone.utc).isoformat(), players=players,
@@ -89,6 +97,7 @@ def fight(containers, players, seconds, output):
     log = (output / 'states.jsonl').open('w')
 
     def record(event, character=None, **details):
+        """Append one event line to states.jsonl."""
         log.write(json.dumps(dict(timestamp=datetime.now(timezone.utc).isoformat(), run_id=output.name, event=event,
                                   character=character, **details)) + '\n')
         log.flush()
@@ -121,19 +130,23 @@ def fight(containers, players, seconds, output):
 
     try:
         record('task_started')
+        # Staging: both fighters logged in and untouched in the arena.
         wait(lambda states: all(map(staged, states, players)), 90,
              'Both selected characters did not become ready in Gurubashi Arena', connecting=True)
         for state, player in zip(states, players):
             player['guid'] = state['self']['guid']
+        # Each harness starts with the other fighter as its opponent.
         for container, opponent in zip(containers, players[::-1]):
             rpc(container, 'duel.prepare', {'opponent': opponent['guid']})
         wait(lambda states: False, 10)  # Equal time for the two harnesses' pre-duel buffs.
         if not all(state['prepared'] and state['opponent']['known'] for state in states):
             raise RuntimeError('The two harnesses did not become ready with a visible opponent')
+        # client-1 challenges; client-2's connector accepts on its own.
         rpc(containers[0], 'duel.challenge')
         print('Duel requested: ' + ' vs '.join(player['name'] for player in players), flush=True)
         wait(lambda states: winner(states, players) or all(state['match']['phase'] == 'fighting' for state in states),
              15, 'The server did not start the duel')
+        # The fight: until both report a winner or an ended duel, or the time limit.
         over = wait(lambda states: winner(states, players) or all(state['match']['phase'] == 'finished' for state in states),
                     seconds)
         result['winner'] = winner(states, players)
@@ -144,6 +157,7 @@ def fight(containers, players, seconds, output):
         result['error'] = str(error)
         raise
     finally:
+        # A result is written whatever happened, and never half-written.
         result.update(states=states, elapsed_ms=(time.monotonic() - started) * 1000)
         (output / 'result.tmp').write_text(json.dumps(result, indent=2) + '\n')
         (output / 'result.tmp').replace(output / 'result.json')
@@ -154,18 +168,21 @@ def fight(containers, players, seconds, output):
 
 
 def duel(seconds, check):
+    """Check both build selections; unless check is set, import the fighters, run the match and erase them."""
     STATE.mkdir(parents=True, exist_ok=True)
     with (STATE / 'lock').open('w') as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)  # One match at a time.
+        # Containers are found by the labels compose gave them.
         ids = {service: docker('ps', '-q', '--filter', 'label=com.docker.compose.project=agent-wow-local',
                                '--filter', 'label=com.docker.compose.service=' + service)
                for service in (*CLIENTS, 'worldserver')}
         if not all(ids.values()):
             raise ValueError('Start the local server and both clients with local/run.py up first')
+        # The catalog as the realm sees it: each build's path, character template and checksum.
         catalog = json.loads(docker('exec', ids['worldserver'], 'cat', '/duel-builds/index.json'))
         templates = {'builds/' + entry['build']: entry for entry in catalog['builds']}
         players = []
-        for client in CLIENTS:
+        for client in CLIENTS:  # Each agent names its build in next-match.json.
             choice = json.loads(docker('exec', ids[client], 'sh', '-c', 'cat /workspace/next-match.json || echo null'))
             build = choice.get('build') if isinstance(choice, dict) else None
             if not isinstance(build, str) or build not in templates:
@@ -179,7 +196,7 @@ def duel(seconds, check):
         if any(docker('exec', ids[client], 'sh', '-c', 'pgrep -ax codex | grep -Ev " (app|exec)-server"', check=False)
                for client in CLIENTS):  # Codex leaves those two daemons running between sessions.
             raise ValueError('Finish and exit Codex in both clients before starting a match')
-        for client in CLIENTS:
+        for client in CLIENTS:  # End any session left from an earlier match.
             logout(ids[client])
         console, created = Console(ids['worldserver']), []
         try:
@@ -187,11 +204,13 @@ def duel(seconds, check):
                 account, password = client.replace('-', '').upper(), secrets.token_hex(8)
                 console(f'account create {account} {password}')  # A fresh password for every match.
                 entry = templates[player['build']]
+                # Imports the build's character template under the new name.
                 load = f"pdump load /duel-builds/{entry['template']} {account} {player['name']}"
                 if ('was changed' not in console(f'account set password {account} {password} {password}')
                         or 'loaded successfully' not in console(load)):
                     raise RuntimeError('Could not import ' + entry['build'])
-                created.append((client, player['name']))
+                created.append((client, player['name']))  # Erased in the cleanup below, whatever happens next.
+                # local-client reads its fighter's name and build from character.json, then logs in.
                 docker('exec', '-i', '--user', 'node', ids[client], 'sh', '-c', 'cat > /workspace/character.json',
                        data=json.dumps(player).encode())
                 docker('exec', '-d', '--user', 'node', '-e', 'WOW_ACCOUNT=' + account, '-e', 'WOW_PASSWORD=' + password,

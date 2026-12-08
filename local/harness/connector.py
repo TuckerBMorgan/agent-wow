@@ -18,11 +18,13 @@ from api.module.v1.session_pb2 import SendPacketRequest
 from api.module.v1.session_pb2_grpc import SessionStub
 import connector_pb2_grpc
 
-TICK = 0.1
+TICK = 0.1  # Seconds between ticks, and the time one tick may take.
 MOVES = {*range(0xb5, 0xc2), 0xda, 0xee}  # MSG_MOVE_* packets: a packed mover GUID, then movement info.
 
 
 class Reader:
+    """A cursor over one packet's bytes."""
+
     def __init__(self, data):
         self.data, self.pos = data, 0
 
@@ -33,18 +35,20 @@ class Reader:
         return values[0] if len(values) == 1 else values
 
     def guid(self):
+        """Read a packed GUID: a mask byte, then only the GUID's non-zero bytes."""
         mask = self.read('B')
         return sum(self.read('B') << 8 * i for i in range(8) if mask >> i & 1)
 
 
 def packed(guid):
+    """Pack a GUID the same way, for packets this client sends."""
     octets = guid.to_bytes(8, 'little')
     return bytes([sum(1 << i for i, octet in enumerate(octets) if octet), *filter(None, octets)])
 
 
 def movement(r):
     """Read movement info; return its flags and [x, y, z, orientation]."""
-    flags, extra = r.read('IH4x')
+    flags, extra = r.read('IH4x')  # Movement flags, extra flags, then a timestamp.
     position = list(r.read('4f'))
     if flags & 0x200:  # On a transport.
         r.guid()
@@ -60,23 +64,25 @@ def placement(r):
     if flags & 0x20:  # Living: movement info, nine speeds, and any spline.
         moving, position = movement(r)
         r.read('36x')
-        if moving & 0x8000000:
+        if moving & 0x8000000:  # A spline: facing and timing, then its points, mode and end point.
             spline = r.read('I')
             r.read('%dx' % (28 + (4 if spline & 0x20000 else 8 if spline & 0x10000 else 12 if spline & 0x8000 else 0)))
             r.read('%dx' % (r.read('I') * 12 + 13))
     elif flags & 0x100:  # Positioned relative to a transport.
         r.guid()
         position = list(r.read('3f12xf4x'))
-    elif flags & 0x40:
+    elif flags & 0x40:  # A stationary object.
         position = list(r.read('4f'))
-    r.read('%dx' % (4 * bool(flags & 8) + 4 * bool(flags & 0x10)))
-    if flags & 4:
+    r.read('%dx' % (4 * bool(flags & 8) + 4 * bool(flags & 0x10)))  # Optional GUID halves.
+    if flags & 4:  # The unit's target.
         r.guid()
+    # Optional transport timer, vehicle and rotation.
     r.read('%dx' % (4 * bool(flags & 2) + 8 * bool(flags & 0x80) + 8 * bool(flags & 0x200)))
     return position
 
 
 def fields(r):
+    """Read changed update fields: mask words, then one value per set bit, keyed by field index."""
     masks = [r.read('I') for _ in range(r.read('B'))]
     return {32 * block + bit: r.read('I') for block, mask in enumerate(masks) for bit in range(32) if mask >> bit & 1}
 
@@ -89,12 +95,16 @@ def load(context):
 
 
 class Duel(connector_pb2_grpc.DuelServicer):
+    """The module's API for one logged-in fighter: its state, its harness loop and its duel."""
+
     def __init__(self):
+        # The client's own API on its socket; the connector sends packets through it.
         self.session = SessionStub(grpc.insecure_channel('unix:' + os.environ['AGENT_WOW_SESSION_SOCKET']))
         self.guid, self.name = int(os.environ['AGENT_WOW_CHARACTER_GUID']), os.environ['AGENT_WOW_CHARACTER_NAME']
-        self.lock, self.stopped = threading.RLock(), threading.Event()
+        self.lock, self.stopped = threading.RLock(), threading.Event()  # Each Prepare makes a new stopped event.
         self.map_id = self.position = self.arbiter = self.starts_at = None
-        self.players, self.spells, self.cooldowns = {}, set(), {}
+        self.players, self.spells, self.cooldowns = {}, set(), {}  # Players in sight, known spells, cooldown ends.
+        # Packets since the last tick (the newest 256), a cast counter, ticks run, and the last error.
         self.events, self.casts, self.ticks, self.error = deque(maxlen=256), 0, 0, ''
         self.match = {'phase': 'waiting', 'opponent': None, 'winner': None}
         self.stopped.set()
@@ -142,6 +152,7 @@ class Duel(connector_pb2_grpc.DuelServicer):
             self.seen(r.guid(), movement(r)[1], now)
 
     def seen(self, guid, position, now):
+        """Note that a tracked player was just observed, and where."""
         if guid in self.players:
             self.players[guid]['updated_at'] = now
             if position:
@@ -153,6 +164,7 @@ class Duel(connector_pb2_grpc.DuelServicer):
         """What this client knows about a player; None where nothing has been observed."""
         player = self.players.get(guid)
         values = player['fields'] if player else {}
+        # Unit fields: 24 health, 25+ power by type, 32 max health, 33+ max power, 59 unit flags.
         field = lambda index: values.get(index, 0) if player else None
         power = field(23) >> 24 & 0xff if player else None  # UNIT_FIELD_BYTES_0 holds the power type.
         return {'guid': str(guid), 'known': player is not None,
@@ -163,6 +175,8 @@ class Duel(connector_pb2_grpc.DuelServicer):
                 'age_ms': (time.monotonic() - player['updated_at']) * 1000 if player else None, 'fields': values}
 
     def state(self):
+        """Both fighters and the match, as status replies and observations report them."""
+        # The server sends only the countdown's length; its end is timed here.
         if self.match['phase'] == 'countdown' and time.monotonic() >= self.starts_at:
             self.match['phase'] = 'fighting'
         opponent = self.match['opponent']
@@ -170,6 +184,7 @@ class Duel(connector_pb2_grpc.DuelServicer):
                 'map_id': self.map_id, 'match': dict(self.match)}
 
     def ready(self):
+        """Whether the login state has arrived: position, spells and the fighter's own object."""
         return bool(self.position and self.spells and self.guid in self.players)
 
     def snapshot(self):
@@ -182,6 +197,7 @@ class Duel(connector_pb2_grpc.DuelServicer):
             return json.loads(json.dumps(result))  # A private copy with JSON types.
 
     def send(self, opcode, payload=b''):
+        """Send one packet through the client; the harness sees it as an outgoing event."""
         self.session.SendPacket(SendPacketRequest(opcode=opcode, payload=payload), timeout=1)
         with self.lock:
             self.events.append({'direction': 'out', 'opcode': opcode, 'payload_hex': payload.hex()})
@@ -191,6 +207,7 @@ class Duel(connector_pb2_grpc.DuelServicer):
                     self.position = movement(r)[1]
 
     def cast(self, spell, target):
+        """Cast a spell on a unit; every cast carries the next counter value."""
         self.casts = (self.casts + 1) % 256
         self.send(0x12e, struct.pack('<BIBI', self.casts, spell, 0, 2) + packed(target))  # CMSG_CAST_SPELL on a unit.
 
@@ -205,7 +222,7 @@ class Duel(connector_pb2_grpc.DuelServicer):
             target = self.guid if target == 'self' else opponent if target == 'opponent' else int(target)
             if not fighting and (kind == 'attack' or kind == 'cast' and target != self.guid):
                 raise ValueError('Attacks and opponent casts must wait for the duel to start')
-            if self.stopped.is_set():
+            if self.stopped.is_set():  # The match ended while this batch was being sent.
                 break
             if kind == 'cast':
                 self.cast(action['spell_id'], target)
@@ -224,6 +241,7 @@ class Duel(connector_pb2_grpc.DuelServicer):
             self.send(0x16d, arbiter)  # CMSG_DUEL_CANCELLED
 
     def run(self, stopped, context):
+        """The harness thread: start once, then tick every 100 ms until stopped or failed."""
         pool = ThreadPoolExecutor(1)  # A callback that overruns is abandoned on this thread.
         try:
             tick, memory = pool.submit(load, context).result(5)
@@ -237,14 +255,15 @@ class Duel(connector_pb2_grpc.DuelServicer):
                     break
                 self.execute(actions)
                 self.ticks, previous, deadline = self.ticks + 1, now, deadline + TICK
-                if deadline < time.monotonic():
+                if deadline < time.monotonic():  # Running late: resume the rhythm from now.
                     deadline = time.monotonic() + TICK
-        except BaseException as error:
+        except BaseException as error:  # Anything the harness raises, SystemExit included.
             if not stopped.is_set():
                 late = isinstance(error, TimeoutError)
                 self.halt('failed', 'harness callback exceeded its time limit' if late else traceback.format_exc())
 
     def Prepare(self, request, context):
+        """Start the harness against one opponent; an earlier match's loop is stopped first."""
         opponent = int(request['opponent'])
         with self.lock:
             if not self.ready() or not 0 < opponent < 2**64 or opponent == self.guid:
@@ -254,12 +273,13 @@ class Duel(connector_pb2_grpc.DuelServicer):
             self.match, self.error, self.ticks = {'phase': 'preparing', 'opponent': opponent, 'winner': None}, '', 0
             self.arbiter = self.starts_at = None
             self.events.clear()
-            build = os.environ.get('SELECTED_BUILD')
+            build = os.environ.get('SELECTED_BUILD')  # The selected build's path, from compose.yaml.
             start = {'build': json.load(open('/' + build)) if build else None, 'initial': self.snapshot(), 'tick_ms': 100}
         threading.Thread(target=self.run, args=(stopped, start), daemon=True).start()
         return Empty()
 
     def Challenge(self, request, context):
+        """Send the duel request (spell 7266) to the prepared opponent."""
         with self.lock:
             if self.stopped.is_set() or self.match['phase'] != 'preparing':
                 context.abort(grpc.StatusCode.FAILED_PRECONDITION, 'Prepare the harness first')
@@ -267,6 +287,7 @@ class Duel(connector_pb2_grpc.DuelServicer):
         return Empty()
 
     def Status(self, request, context):
+        """What the coordinator polls: the match, both fighters, the tick count and any error."""
         with self.lock:
             reply = Struct()
             reply.update(json.loads(json.dumps(dict(
@@ -275,6 +296,7 @@ class Duel(connector_pb2_grpc.DuelServicer):
             return reply
 
     def OnPacket(self, packet, context):
+        """Take one subscribed world packet: track it, queue it for the next tick, and follow the duel."""
         op, data = packet.opcode, packet.payload
         try:
             with self.lock:
@@ -305,15 +327,17 @@ class Duel(connector_pb2_grpc.DuelServicer):
         return Empty()
 
     def Stop(self, request, context):
+        """The before_logout hook: stop the harness and forfeit an unfinished duel."""
         self.halt('finished')
         return Empty()
 
 
 if __name__ == '__main__':
+    # Serve the duel API and the health check the client polls, on the socket the client mounted.
     server = grpc.server(ThreadPoolExecutor(4))
     connector_pb2_grpc.add_DuelServicer_to_server(Duel(), server)
     health_pb2_grpc.add_HealthServicer_to_server(health.HealthServicer(), server)
     server.add_insecure_port('unix:' + os.environ['AGENT_WOW_MODULE_SOCKET'])
     server.start()
-    os.chmod(os.environ['AGENT_WOW_MODULE_SOCKET'], 0o666)
+    os.chmod(os.environ['AGENT_WOW_MODULE_SOCKET'], 0o666)  # The client connects as another user.
     server.wait_for_termination()
