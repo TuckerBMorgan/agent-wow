@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Run rounds of duels between agents: each prepares a harness with Codex, every pair duels, and the results go back.
 
-Run python3 local/tournament.py [--rounds 100] [--seconds 180] [--roster FILE | --base | --resume FOLDER].
+Run python3 local/tournament.py [--rounds 100] [--seconds 180] [--roster FILE | --resume FOLDER].
 State, logs and results: tmp/local/tournaments/.
 """
 import argparse
@@ -50,10 +50,7 @@ def scores(names, matches):
 
 
 def entrants(state, data):
-    """Each entrant's container. A roster tournament first starts one client per entrant."""
-    base = duel.containers(*duel.CLIENTS)
-    if data['base_clients']:
-        return base
+    """Start one client per entrant, unless it is already running, and return each entrant's container."""
     config = state / 'compose.json'
     if not config.exists():  # A copy of client-1 per entrant, with volumes of its own, on the realm's network.
         realm = json.loads(subprocess.run([sys.executable, Path(__file__).with_name('run.py'), 'config', '--format', 'json'],
@@ -71,7 +68,8 @@ def entrants(state, data):
     subprocess.run(['docker', 'compose', '-p', data['project'], '-f', config, 'up', '--detach', '--wait',
                     '--wait-timeout', '240', '--no-recreate', '--pull', 'never'], check=True)
     ids = duel.containers(*data['entrants'], project=data['project'])
-    auth = docker('exec', '--user', 'node', base['client-1'], 'cat', '/home/node/.codex/auth.json').encode()
+    source = duel.containers('client-1')['client-1']
+    auth = docker('exec', '--user', 'node', source, 'cat', '/home/node/.codex/auth.json').encode()
     for cid in ids.values():  # client-1's Codex login, for an entrant that has none yet.
         docker('exec', '-i', '--user', 'node', cid, 'sh', '-ec',
                'umask 077; mkdir -p ~/.codex; test -s ~/.codex/auth.json || cat > ~/.codex/auth.json', data=auth)
@@ -249,9 +247,8 @@ def run(args, roster):
     with (state / 'lock').open('a') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)  # One runner per tournament.
         data = json.loads(checkpoint.read_text()) if args.resume else dict(
-            run_id=state.name, project='agent-wow-tournament-' + state.name.lower(), entrants=roster, base_clients=args.base,
-            rounds_requested=args.rounds, seconds=args.seconds, rounds=[],
-            sessions=dict.fromkeys(roster, '--last') if args.base else {})  # --last continues a client's latest conversation.
+            run_id=state.name, project='agent-wow-tournament-' + state.name.lower(), entrants=roster,
+            rounds_requested=args.rounds, seconds=args.seconds, rounds=[], sessions={})
         if data.get('status') == 'finished':
             return
         data.pop('error', None)
@@ -274,9 +271,8 @@ if __name__ == '__main__':
     parser.add_argument('--rounds', type=int, default=100)
     parser.add_argument('--seconds', type=int, default=180)
     parser.add_argument('--resume', type=Path)
-    parser.add_argument('--base', action='store_true', help='Continue client-1 and client-2 instead of creating the roster entrants')
     args = parser.parse_args()
-    roster = {} if args.resume else dict.fromkeys(duel.CLIENTS, {}) if args.base else json.loads(args.roster.read_text())
+    roster = {} if args.resume else json.loads(args.roster.read_text())
     if not args.resume and (not isinstance(roster, dict) or len(roster) < 2 or args.rounds < 1 or args.seconds < 1):
         parser.error('Need a roster of at least two entrants, one round, and a positive duel duration')
     for n, cfg in roster.items():
