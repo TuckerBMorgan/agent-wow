@@ -1,0 +1,5 @@
+{
+  "high":   {"model": "gpt-6.1-sol", "effort": "high"},
+  "medium": {"model": "gpt-6.1-sol", "effort": "medium"},
+  "low":    {"model": "gpt-6.1-sol", "effort": "low"}
+}
