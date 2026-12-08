@@ -1,18 +1,21 @@
 # Merged over runtime/compose.yaml by local/run.py: a console and the character catalog for the realm, plus two clients.
 x-client: &client
   image: agent-wow-clients:local
+  # Paths are relative to the repository root; the Dockerfile names the two extra contexts.
   build: {context: local, additional_contexts: {api: api, duel-workspace: tmp/local/duel-workspace}}
   privileged: true  # Each client runs its gameplay modules in its own Docker engine.
   tmpfs: ["/run:mode=0755"]  # Daemon PID files and sockets must disappear between starts.
-  networks: [game]
+  networks: [game]  # The realm's network, with authserver and worldserver.
+  # Healthy once the inner Docker engine answers.
   healthcheck: {test: [CMD, docker, info], interval: 5s, timeout: 5s, retries: 120}
 
 services:
   database:
-    volumes: ["database:/var/lib/mysql"]
+    volumes: ["database:/var/lib/mysql"]  # The realm's data survives restarts.
   worldserver:
     stdin_open: true  # local/duel.py types console commands.
-    volumes: ["${DUEL_BUILDS:?Use local/run.py}:/duel-builds:ro"]
+    volumes: ["${DUEL_BUILDS:?Use local/run.py}:/duel-builds:ro"]  # Character templates for pdump load.
+  # Per client: the agent's workspace, its home (Codex login), the inner engine's images, and the catalog.
   client-1:
     <<: *client
     volumes: ["client-1-workspace:/workspace", "client-1-home:/home/node", "client-1-docker:/var/lib/docker",

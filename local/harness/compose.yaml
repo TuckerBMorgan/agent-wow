@@ -1,8 +1,9 @@
+# The duel module's container; the agent-wow client starts it at login and stops it at logout.
 services:
   module:
     image: agent-wow-harness:local
     build: {context: /opt/connector, dockerfile_inline: "FROM scratch\nCOPY . /"}  # Its files ship in the client image.
     command: [python, -u, /duel/connector.py]
-    network_mode: none
-    environment: {SELECTED_BUILD: "${AGENT_WOW_SELECTED_BUILD:-}"}
-    volumes: [".:/harness:ro", "../../builds:/builds:ro"]
+    network_mode: none  # It talks to the client only over the sockets the client mounts in.
+    environment: {SELECTED_BUILD: "${AGENT_WOW_SELECTED_BUILD:-}"}  # Set by local-client.
+    volumes: [".:/harness:ro", "../../builds:/builds:ro"]  # This folder, with harness.py, and the catalog.

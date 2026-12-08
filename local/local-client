@@ -1,11 +1,15 @@
 #!/bin/sh
 # Log in as the fighter in /workspace/character.json and serve its control API; local/duel.py starts this.
+# Everything printed from here on goes to the session log.
 cd /workspace && exec > logs/session.log 2>&1 || exit
+# No fighter selected: nothing to do.
 name=$(jq -er .name character.json) || exit 0
+# Only duel.py passes credentials; a restart by hand reuses the saved ones.
 [ -z "$WOW_ACCOUNT" ] || printf '%s\n%s\n' "$WOW_ACCOUNT" "$WOW_PASSWORD" | agent-wow auth init
 # The account and character were created moments ago; wait until the realm lists them.
 until agent-wow auth login --timeout 10s && agent-wow char list --json --timeout 5s |
         jq -e --arg name "$name" 'any(.characters[]; .name == $name)'; do
     [ $((tries += 1)) -lt 20 ] && sleep 3 || exit 1
 done
+# Become the game session; the duel module's compose file reads the selected build from the environment.
 AGENT_WOW_SELECTED_BUILD=$(jq -r .build character.json) exec agent-wow char play "$name" --timeout 30s
