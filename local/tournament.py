@@ -1,13 +1,12 @@
 #!/usr/bin/env python3
 """Run rounds of duels between agents: each prepares a harness with Codex, every pair duels, and the results go back.
 
-Run python3 local/tournament.py [--rounds 100] [--seconds 180] [--roster FILE | --resume FOLDER].
+Run python3 local/tournament.py [--rounds 100] [--seconds 180] [--roster FILE].
 State, logs and results: tmp/local/tournaments/.
 """
 import argparse
 from contextlib import ExitStack, closing
 from datetime import datetime, timezone
-import fcntl
 import hashlib
 from itertools import combinations
 import json
@@ -38,41 +37,40 @@ def save(path, value):
 
 
 def scores(names, matches):
-    """Each entrant's wins, losses, draws and points (a win 1, a draw 0.5) over the finished matches."""
+    """Each entrant's wins, losses, draws and points (a win 1, a draw 0.5) over the matches."""
     table = {n: dict(wins=0, losses=0, draws=0, points=0) for n in names}
     for m in matches:
-        if m['status'] == 'finished':
-            for n in m['entrants']:
-                outcome = 'draws' if m['winner'] is None else 'wins' if n == m['winner'] else 'losses'
-                table[n][outcome] += 1
-                table[n]['points'] += {'wins': 1, 'draws': 0.5, 'losses': 0}[outcome]
+        for n in m['entrants']:
+            outcome = 'draws' if m['winner'] is None else 'wins' if n == m['winner'] else 'losses'
+            table[n][outcome] += 1
+            table[n]['points'] += {'wins': 1, 'draws': 0.5, 'losses': 0}[outcome]
     return table
 
 
 def entrants(state, data):
-    """Start one client per entrant, unless it is already running, and return each entrant's container."""
+    """Start one client per entrant and return each entrant's container."""
+    # A copy of client-1 per entrant, with volumes of its own, on the realm's network.
+    realm = json.loads(subprocess.run([sys.executable, Path(__file__).with_name('run.py'), 'config', '--format', 'json'],
+                                      check=True, capture_output=True).stdout)
+    client = realm['services']['client-1']
+    shared = {key: client[key] for key in ('image', 'privileged', 'tmpfs', 'healthcheck', 'networks')}
+    builds = [volume for volume in client['volumes'] if volume['target'] == '/workspace/builds']
+    services, volumes = {}, {}
+    for name in data['entrants']:
+        mounts = {name + '-workspace': '/workspace', name + '-home': '/home/node', name + '-docker': '/var/lib/docker'}
+        volumes.update(dict.fromkeys(mounts, {}))
+        services[name] = dict(shared, volumes=[f'{volume}:{target}' for volume, target in mounts.items()] + builds)
+    network = dict(external=True, name=realm['networks']['game']['name'])
     config = state / 'compose.json'
-    if not config.exists():  # A copy of client-1 per entrant, with volumes of its own, on the realm's network.
-        realm = json.loads(subprocess.run([sys.executable, Path(__file__).with_name('run.py'), 'config', '--format', 'json'],
-                                          check=True, capture_output=True).stdout)
-        client = realm['services']['client-1']
-        shared = {key: client[key] for key in ('image', 'privileged', 'tmpfs', 'healthcheck', 'networks')}
-        builds = [volume for volume in client['volumes'] if volume['target'] == '/workspace/builds']
-        services, volumes = {}, {}
-        for name in data['entrants']:
-            mounts = {name + '-workspace': '/workspace', name + '-home': '/home/node', name + '-docker': '/var/lib/docker'}
-            volumes.update(dict.fromkeys(mounts, {}))
-            services[name] = dict(shared, volumes=[f'{volume}:{target}' for volume, target in mounts.items()] + builds)
-        network = dict(external=True, name=realm['networks']['game']['name'])
-        save(config, dict(services=services, volumes=volumes, networks={'game': network}))
+    save(config, dict(services=services, volumes=volumes, networks={'game': network}))
     subprocess.run(['docker', 'compose', '-p', data['project'], '-f', config, 'up', '--detach', '--wait',
-                    '--wait-timeout', '240', '--no-recreate', '--pull', 'never'], check=True)
+                    '--wait-timeout', '240', '--pull', 'never'], check=True)
     ids = duel.containers(*data['entrants'], project=data['project'])
     source = duel.containers('client-1')['client-1']
     auth = docker('exec', '--user', 'node', source, 'cat', '/home/node/.codex/auth.json').encode()
-    for cid in ids.values():  # client-1's Codex login, for an entrant that has none yet.
+    for cid in ids.values():  # Every entrant gets client-1's Codex login.
         docker('exec', '-i', '--user', 'node', cid, 'sh', '-ec',
-               'umask 077; mkdir -p ~/.codex; test -s ~/.codex/auth.json || cat > ~/.codex/auth.json', data=auth)
+               'umask 077; mkdir -p ~/.codex; cat > ~/.codex/auth.json', data=auth)
     return ids
 
 
@@ -88,12 +86,8 @@ def snapshot(cid, archive=None):
 
 
 def result(path):
-    """A match's result, or None unless its duel ran to a win or a draw."""
-    try:
-        result = json.loads((Path(path) / 'result.json').read_text())
-    except (OSError, ValueError):
-        return None
-    return None if result['outcome'] == 'error' else result
+    """A fought match's result."""
+    return json.loads((Path(path) / 'result.json').read_text())
 
 
 def deliver(ids, pair, path, target):
@@ -165,61 +159,47 @@ def turns(ids, roster, sessions, prompts, directory):
 
 
 def play_match(directory, data, rd, ids, pair):
-    """Duel one pair, unless this round already has their result."""
-    match = next((m for m in reversed(rd['matches']) if set(m['entrants']) == set(pair)), None)
-    if match and match['status'] == 'finished':
-        return
-    fought = None
-    if match and match['status'] == 'dueling':  # Interrupted: count the fight if it had written its result.
-        fought = result(match['path'])
-        if fought is None:
-            match['status'] = 'error'
-    if fought is None:
-        for n in pair:
-            if snapshot(ids[n]) != rd['submissions'][n]['sha256']:
-                raise RuntimeError(f'{n}: submission changed during the round')
-        path = directory / 'matches' / ('-vs-'.join(pair) + '-' + secrets.token_hex(3))
-        match = dict(entrants=list(pair), status='dueling', path=str(path))
-        rd['matches'].append(match)
-        save(directory.parent / 'summary.json', data)
-        try:
-            duel.duel(data['seconds'], False, {n: ids[n] for n in pair}, path, wait=True)
-        except Exception as exc:
-            match.update(status='error', error=str(exc))
-            raise
-        fought = result(path)
+    """Duel one pair and record who won."""
+    for n in pair:
+        if snapshot(ids[n]) != rd['submissions'][n]['sha256']:
+            raise RuntimeError(f'{n}: submission changed during the round')
+    path = directory / 'matches' / ('-vs-'.join(pair) + '-' + secrets.token_hex(3))
+    match = dict(entrants=list(pair), status='dueling', path=str(path))
+    rd['matches'].append(match)
+    save(directory.parent / 'summary.json', data)
+    try:
+        duel.duel(data['seconds'], False, {n: ids[n] for n in pair}, path, wait=True)
+    except Exception as exc:
+        match.update(status='error', error=str(exc))
+        raise
+    fought = result(path)
     fighters = {p['name']: n for p, n in zip(fought['players'], match['entrants'])}
     match.update(status='finished', winner=fighters.get(fought['winner']), outcome=fought['outcome'])
 
 
 def play(state, data, ids):
-    """Every round still to do: prepare all entrants, duel every pair, then hand each entrant its results."""
-    checkpoint = state / 'summary.json'
+    """Every round: prepare all entrants, duel every pair, then hand each entrant its results."""
+    summary = state / 'summary.json'
     roster, rounds = data['entrants'], data['rounds']
     for i in range(data['rounds_requested']):
-        if i == len(rounds):
-            rounds.append(dict(number=i + 1, status='preparing', matches=[], submissions={}))
-        rd = rounds[i]
-        if rd['status'] == 'finished':
-            continue
+        rd = dict(number=i + 1, status='preparing', matches=[], submissions={})
+        rounds.append(rd)
         directory = state / f'round-{i + 1:04d}'
-        directory.mkdir(exist_ok=True)
-        data['status'] = rd['status'] = 'preparing'
-        save(checkpoint, data)
+        directory.mkdir()
+        data['status'] = 'preparing'
+        save(summary, data)
         prompts = dict.fromkeys(roster, PROMPT)
         if i:
             last = rounds[i - 1]
             prompt = ('You won {wins}, lost {losses}, and drew {draws} duels last round; '
                       f'review the logs in {last["feedback"]}/ and improve your harness for the next round.')
             prompts = {n: prompt.format(**last['results'][n]) for n in roster}
-        pending = {n: prompts[n] for n in roster if n not in rd['submissions']}  # A resumed round keeps its submissions.
-        with closing(turns(ids, roster, data['sessions'], pending, directory / 'preparations')) as finished:
+        with closing(turns(ids, roster, data['sessions'], prompts, directory / 'preparations')) as finished:
             for n, out in finished:
-                save(checkpoint, data)
                 duel.duel(0, True, {n: ids[n]}, wait=True)  # The build selection must be valid.
                 archive = directory / (n + '-submission.tar.gz')
                 rd['submissions'][n] = dict(sha256=snapshot(ids[n], archive), archive=str(archive), preparation=str(out))
-                save(checkpoint, data)
+                save(summary, data)
         target = f'/workspace/feedback/{state.name}/round-{i + 1:04d}'
         pairs = list(combinations(roster, 2))
         offset = i % len(pairs)
@@ -227,42 +207,30 @@ def play(state, data, ids):
         for pair in pairs[offset:] + pairs[:offset]:  # The order rotates and the challenger alternates between rounds.
             play_match(directory, data, rd, ids, pair[::-1] if i % 2 else pair)
             data['standings'] = scores(roster, (m for r in rounds for m in r['matches']))
-            save(checkpoint, data)
+            save(summary, data)
         for m in rd['matches']:
-            if m['status'] == 'finished':
-                deliver(ids, m['entrants'], m['path'], target + '/' + '-vs-'.join(m['entrants']))
+            deliver(ids, m['entrants'], m['path'], target + '/' + '-vs-'.join(m['entrants']))
         rd.update(status='finished', feedback=target, results=scores(roster, rd['matches']))
-        save(checkpoint, data)
+        save(summary, data)
         print(f'Round {i + 1} finished: {data["standings"]}', flush=True)
 
 
 def run(args, roster):
-    """Start a tournament, or resume one from its summary.json."""
-    stamp = datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ-') + secrets.token_hex(3)
-    state = args.resume.resolve() if args.resume else duel.STATE / 'tournaments' / stamp
-    checkpoint = state / 'summary.json'
-    if args.resume and not checkpoint.is_file():
-        raise ValueError(f'Missing tournament checkpoint: {checkpoint}')
-    state.mkdir(mode=0o700, parents=True, exist_ok=True)
-    with (state / 'lock').open('a') as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)  # One runner per tournament.
-        data = json.loads(checkpoint.read_text()) if args.resume else dict(
-            run_id=state.name, project='agent-wow-tournament-' + state.name.lower(), entrants=roster,
-            rounds_requested=args.rounds, seconds=args.seconds, rounds=[], sessions={})
-        if data.get('status') == 'finished':
-            return
-        data.pop('error', None)
-        data['status'] = 'setting_up'
-        save(checkpoint, data)
-        print(f'Tournament: {state}', flush=True)
-        try:
-            play(state, data, entrants(state, data))
-            data['status'] = 'finished'
-        except BaseException as exc:
-            data.update(status='interrupted' if isinstance(exc, KeyboardInterrupt) else 'failed', error=str(exc))
-            raise
-        finally:
-            save(checkpoint, data)
+    """Run a tournament, keeping its progress in summary.json."""
+    state = duel.STATE / 'tournaments' / (datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ-') + secrets.token_hex(3))
+    state.mkdir(mode=0o700, parents=True)
+    data = dict(run_id=state.name, project='agent-wow-tournament-' + state.name.lower(), entrants=roster,
+                rounds_requested=args.rounds, seconds=args.seconds, rounds=[], sessions={}, status='setting_up')
+    save(state / 'summary.json', data)
+    print(f'Tournament: {state}', flush=True)
+    try:
+        play(state, data, entrants(state, data))
+        data['status'] = 'finished'
+    except BaseException as exc:
+        data.update(status='interrupted' if isinstance(exc, KeyboardInterrupt) else 'failed', error=str(exc))
+        raise
+    finally:
+        save(state / 'summary.json', data)
 
 
 if __name__ == '__main__':
@@ -270,10 +238,9 @@ if __name__ == '__main__':
     parser.add_argument('--roster', type=Path, default=Path(__file__).with_name('roster.json'))
     parser.add_argument('--rounds', type=int, default=100)
     parser.add_argument('--seconds', type=int, default=180)
-    parser.add_argument('--resume', type=Path)
     args = parser.parse_args()
-    roster = {} if args.resume else json.loads(args.roster.read_text())
-    if not args.resume and (not isinstance(roster, dict) or len(roster) < 2 or args.rounds < 1 or args.seconds < 1):
+    roster = json.loads(args.roster.read_text())
+    if not isinstance(roster, dict) or len(roster) < 2 or args.rounds < 1 or args.seconds < 1:
         parser.error('Need a roster of at least two entrants, one round, and a positive duel duration')
     for n, cfg in roster.items():
         account = n.replace('-', '')  # duel.py names the entrant's game account this way: 16 characters at most, no two alike.
