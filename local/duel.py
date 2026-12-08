@@ -167,22 +167,35 @@ def fight(containers, players, seconds, output):
     print('Winner: ' + result['winner'] if result['winner'] else 'Draw: time limit reached', flush=True)
 
 
-def duel(seconds, check):
-    """Check both build selections; unless check is set, import the fighters, run the match and erase them."""
+def containers(*services, project='agent-wow-local'):
+    """Find running containers by the labels compose gave them."""
+    ids = {service: docker('ps', '-q', '--filter', 'label=com.docker.compose.project=' + project,
+                           '--filter', 'label=com.docker.compose.service=' + service) for service in services}
+    if not all(ids.values()):
+        raise ValueError('Start the local server and both clients with local/run.py up first')
+    return ids
+
+
+def codex(container):
+    """Whether Codex is working in a client; the two daemons it leaves running between sessions do not count."""
+    return docker('exec', container, 'sh', '-c', 'pgrep -ax codex | grep -Ev " (app|exec)-server"', check=False)
+
+
+def duel(seconds, check, ids=None, output=None, wait=False):
+    """Check the build selections; unless check is set, import the fighters, run the match and erase them.
+
+    ids maps each client's name to its container, the challenger first (default: client-1 and client-2).
+    output is the result folder. wait queues behind a running match instead of failing.
+    """
     STATE.mkdir(parents=True, exist_ok=True)
     with (STATE / 'lock').open('w') as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)  # One match at a time.
-        # Containers are found by the labels compose gave them.
-        ids = {service: docker('ps', '-q', '--filter', 'label=com.docker.compose.project=agent-wow-local',
-                               '--filter', 'label=com.docker.compose.service=' + service)
-               for service in (*CLIENTS, 'worldserver')}
-        if not all(ids.values()):
-            raise ValueError('Start the local server and both clients with local/run.py up first')
+        fcntl.flock(lock, fcntl.LOCK_EX | (0 if wait else fcntl.LOCK_NB))  # One match at a time.
+        ids, world = ids or containers(*CLIENTS), containers('worldserver')['worldserver']
         # The catalog as the realm sees it: each build's path, character template and checksum.
-        catalog = json.loads(docker('exec', ids['worldserver'], 'cat', '/duel-builds/index.json'))
+        catalog = json.loads(docker('exec', world, 'cat', '/duel-builds/index.json'))
         templates = {'builds/' + entry['build']: entry for entry in catalog['builds']}
         players = []
-        for client in CLIENTS:  # Each agent names its build in next-match.json.
+        for client in ids:  # Each agent names its build in next-match.json.
             choice = json.loads(docker('exec', ids[client], 'sh', '-c', 'cat /workspace/next-match.json || echo null'))
             build = choice.get('build') if isinstance(choice, dict) else None
             if not isinstance(build, str) or build not in templates:
@@ -190,17 +203,16 @@ def duel(seconds, check):
             players.append(dict(name=name(), build=build, template_sha256=templates[build]['sha256'],
                                 catalog_version=catalog['version']))
         print(json.dumps([dict(client=client, build=player['build'].removeprefix('builds/'))
-                          for client, player in zip(CLIENTS, players)], indent=2), flush=True)
+                          for client, player in zip(ids, players)], indent=2), flush=True)
         if check:
             return
-        if any(docker('exec', ids[client], 'sh', '-c', 'pgrep -ax codex | grep -Ev " (app|exec)-server"', check=False)
-               for client in CLIENTS):  # Codex leaves those two daemons running between sessions.
+        if any(map(codex, ids.values())):
             raise ValueError('Finish and exit Codex in both clients before starting a match')
-        for client in CLIENTS:  # End any session left from an earlier match.
+        for client in ids:  # End any session left from an earlier match.
             logout(ids[client])
-        console, created = Console(ids['worldserver']), []
+        console, created = Console(world), []
         try:
-            for client, player in zip(CLIENTS, players):
+            for client, player in zip(ids, players):
                 account, password = client.replace('-', '').upper(), secrets.token_hex(8)
                 console(f'account create {account} {password}')  # A fresh password for every match.
                 entry = templates[player['build']]
@@ -217,7 +229,7 @@ def duel(seconds, check):
                        ids[client], 'local-client')
                 print(f"{client}: imported {entry['build']} as {player['name']}", flush=True)
             run_id = datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ-') + secrets.token_hex(3)
-            fight([ids[client] for client in CLIENTS], players, seconds, STATE / 'duels' / run_id)
+            fight(list(ids.values()), players, seconds, output or STATE / 'duels' / run_id)
         finally:
             failed = []
             for client, character in created:
