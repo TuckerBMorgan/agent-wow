@@ -176,11 +176,6 @@ def containers(*services, project='agent-wow-local'):
     return ids
 
 
-def codex(container):
-    """Whether Codex is working in a client; the two daemons it leaves running between sessions do not count."""
-    return docker('exec', container, 'sh', '-c', 'pgrep -ax codex | grep -Ev " (app|exec)-server"', check=False)
-
-
 def duel(seconds, check, ids=None, output=None, wait=False):
     """Check the build selections; unless check is set, import the fighters, run the match and erase them.
 
@@ -206,7 +201,8 @@ def duel(seconds, check, ids=None, output=None, wait=False):
                           for client, player in zip(ids, players)], indent=2), flush=True)
         if check:
             return
-        if any(map(codex, ids.values())):
+        if any(docker('exec', ids[client], 'sh', '-c', 'pgrep -ax codex | grep -Ev " (app|exec)-server"', check=False)
+               for client in ids):  # Codex leaves those two daemons running between sessions.
             raise ValueError('Finish and exit Codex in both clients before starting a match')
         for client in ids:  # End any session left from an earlier match.
             logout(ids[client])

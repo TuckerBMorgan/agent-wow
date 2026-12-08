@@ -110,9 +110,6 @@ def turns(ids, roster, sessions, prompts, directory):
         try:
             for name, prompt in prompts.items():
                 cfg, cid = roster[name], ids[name]
-                if duel.codex(cid) or docker('exec', cid, 'pgrep', '-x', 'agent-wow', check=False):
-                    raise ValueError(name + ' is busy; finish its current session first')
-                docker('exec', '--user', 'node', cid, 'codex', 'login', 'status')
                 out = directory / (name + '-' + secrets.token_hex(3))
                 out.mkdir(parents=True)
                 (out / (name + '.prompt.txt')).write_text(prompt + '\n')
@@ -196,7 +193,6 @@ def play(state, data, ids):
             prompts = {n: prompt.format(**last['results'][n]) for n in roster}
         with closing(turns(ids, roster, data['sessions'], prompts, directory / 'preparations')) as finished:
             for n, out in finished:
-                duel.duel(0, True, {n: ids[n]}, wait=True)  # The build selection must be valid.
                 archive = directory / (n + '-submission.tar.gz')
                 rd['submissions'][n] = dict(sha256=snapshot(ids[n], archive), archive=str(archive), preparation=str(out))
                 save(summary, data)
