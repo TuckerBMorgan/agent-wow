@@ -38,9 +38,20 @@ def rpc(container, method, params=None, timeout=10):
 
 
 def logout(container):
-    """End the client's game session, if it has one."""
-    if docker('exec', container, 'pgrep', '-x', 'agent-wow', check=False):
-        rpc(container, 'session.logout', timeout=40)
+    """End the client's game session, if it has one, and wait for the client to exit."""
+    def running():
+        return docker('exec', container, 'pgrep', '-x', 'agent-wow', check=False)
+
+    if running():
+        try:
+            rpc(container, 'session.logout', timeout=40)
+        except RuntimeError:
+            pass  # A client that is already leaving has closed its control API.
+        deadline = time.monotonic() + 30  # It stops its module's container before it exits.
+        while running():
+            if time.monotonic() > deadline:
+                raise RuntimeError('The game client did not exit after logging out')
+            time.sleep(0.5)
 
 
 def name(prefix='Duel'):
